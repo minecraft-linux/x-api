@@ -1286,10 +1286,9 @@ impl<'t> HashedReader<'t> {
                 hash_io,
                 hash_bytes_start,
                 // Check correctness
-                0,
-                // data_length.map_or(0, |v| {
-                //     hash_bytes_start + (v.0 as usize).div_ceil(HASH_ENTRIES_IN_PAGE) * 4096 - 1
-                // }),
+                data_length.map_or(0, |v| {
+                    (hash_bytes_start + (v.0 as usize).div_ceil(HASH_ENTRIES_IN_PAGE) + 1 /* ensure we always have a long enough hash stream */) * 4096 - 1
+                }),
             );
             ChannelReader {
                 in_prov_valid: in_hash,
