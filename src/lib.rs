@@ -942,14 +942,24 @@ pub async fn run(
     market: Option<String>,
     env: HashMap<&str, String>,
 ) -> ExitCode {
-    let exe = if let Ok(mut fs) = tokio::fs::File::open(Path::new(&source).join("MicrosoftGame.config")).await {
+    let exe = if let Ok(mut fs) =
+        tokio::fs::File::open(Path::new(&source).join("MicrosoftGame.config")).await
+    {
         use tokio::io::AsyncReadExt;
         let mut bytes = String::new();
         fs.read_to_string(&mut bytes).await.unwrap();
 
         let config: Game = quick_xml::de::from_str(&bytes).unwrap();
-        
-        Some(config.executable_list.executables.first().unwrap().name.clone())
+
+        Some(
+            config
+                .executable_list
+                .executables
+                .first()
+                .unwrap()
+                .name
+                .clone(),
+        )
     } else {
         exe
     };

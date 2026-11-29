@@ -374,7 +374,7 @@ impl Package {
         println!("vduid: {}", self.xvd_header.vduid);
         println!("product_id: {}", self.xvd_header.product_id);
         println!("embedded_xvd_pduid: {}", self.xvd_header.embedded_xvd_pduid);
-        
+
         for (n, v) in &self.package_files {
             println!("{}\n{}", n, v);
         }
@@ -427,7 +427,11 @@ impl Package {
     where
         ReaderFactory: RangeReaderFactory + Send + 'static + Clone,
     {
-        let residients: Vec<_> = self.region_headers.iter().take_while(|h| h.flags.contains(XvcRegionFlags::RESIDENT)).collect();
+        let residients: Vec<_> = self
+            .region_headers
+            .iter()
+            .take_while(|h| h.flags.contains(XvcRegionFlags::RESIDENT))
+            .collect();
         let start = residients.first().unwrap().offset;
         let end = residients.last().unwrap().offset + residients.last().unwrap().length;
         let rclone = reader.clone();
@@ -440,7 +444,7 @@ impl Package {
                 .map_err(|_| std::io::Error::other("ukn"))?;
             let prog = Arc::new(RangeProgress {
                 start: 0 as usize,
-                cur: AtomicUsize::new(0 as usize)
+                cur: AtomicUsize::new(0 as usize),
             });
             registry.push(prog.clone());
             prog
@@ -449,7 +453,12 @@ impl Package {
         let d2 = destination.clone();
         let layout = self.xvd_header.layout();
         let needs_fetch = self.sfiles.is_empty();
-        let ft: JoinHandle<std::prelude::v1::Result<Vec<(String, u64, u64, u64, bool)>, Box<dyn std::error::Error + Send>>> = tokio::task::spawn_blocking(move || {
+        let ft: JoinHandle<
+            std::prelude::v1::Result<
+                Vec<(String, u64, u64, u64, bool)>,
+                Box<dyn std::error::Error + Send>,
+            >,
+        > = tokio::task::spawn_blocking(move || {
             fetch_residual_data(start, end, rclone, prog, d2, layout, needs_fetch)
         });
 
@@ -492,12 +501,9 @@ impl Package {
         let mut region_offset = region_headers[0].offset;
         let mut file_map = Vec::new();
         let mut region_list = &mut file_map.push_mut((region_headers[0].clone(), Vec::new())).1;
-        let mut st : Option<Arc<_>> = None;
+        let mut st: Option<Arc<_>> = None;
         let csfiles = if self.sfiles.is_empty() {
-            let ntfs_files = self
-                    .progress
-                    .ntfs_files
-                    .lock().unwrap();
+            let ntfs_files = self.progress.ntfs_files.lock().unwrap();
             st = Some(ntfs_files.clone());
             &st.as_ref().unwrap()
         } else {
@@ -610,6 +616,7 @@ impl Package {
     where
         ReaderFactory: RangeReaderFactory + Send + 'static,
     {
+        // TODO ensure sfiles to be loaded either via segmentation or ntfs
         // if self.sfiles.is_empty() {
         //     Err(std::io::Error::other("legacy file requires NTFS"))?;
         // }
@@ -652,7 +659,7 @@ impl Package {
                 .map_err(|_| std::io::Error::other("ukn"))?;
             let prog = Arc::new(RangeProgress {
                 start: offset.to_bytes().0 as usize,
-                cur: AtomicUsize::new(offset.to_bytes().0 as usize)
+                cur: AtomicUsize::new(offset.to_bytes().0 as usize),
             });
             registry.push(prog.clone());
             prog
@@ -664,16 +671,13 @@ impl Package {
             let mut buf = bytes::BytesMut::with_capacity(byte_len);
             buf.resize(byte_len, 0);
             for (region, files) in file_map {
-                println!("files {}", files.len());
                 let mut decryption = if region.key_id.is_encrypted() {
                     full_key.map(|full_key| DecryptionsRuntime::new(&header, &region, full_key))
                 } else {
                     None
                 };
                 hr.encypted = region.key_id.is_encrypted();
-                // hr.decryption = decryption.take();
                 for (entry, o, ps, bs, e) in files {
-                    println!("f {} keep encrypt {e}", &entry);
                     hr.assert_position(o.to_bytes().0 as usize);
                     let mut fout = if destination.is_some() {
                         let file_name = PathBuf::from(destination.as_ref().unwrap())
@@ -683,11 +687,6 @@ impl Package {
                     } else {
                         None
                     };
-                    // if hr.decryption.is_none() && !e {
-                    //     hr.decryption = decryption.take();
-                    // } else if decryption.is_none() && e {
-                    //     decryption = hr.decryption.take();
-                    // }
                     if e {
                         if hr.decryption.is_some() {
                             decryption = hr.decryption.take();
@@ -771,25 +770,38 @@ impl Package {
     }
 }
 
-fn fetch_residual_data<ReaderFactory>(start: Pages, end: Pages, rclone: ReaderFactory, prog: Arc<RangeProgress>, d2: String, layout: XvdLayout, needs_fetch: bool) -> std::prelude::v1::Result<Vec<(String, u64, u64, u64, bool)>, Box<dyn std::error::Error + Send>> where ReaderFactory: RangeReaderFactory + Send + 'static + Clone {
+fn fetch_residual_data<ReaderFactory>(
+    start: Pages,
+    end: Pages,
+    rclone: ReaderFactory,
+    prog: Arc<RangeProgress>,
+    d2: String,
+    layout: XvdLayout,
+    needs_fetch: bool,
+) -> std::prelude::v1::Result<Vec<(String, u64, u64, u64, bool)>, Box<dyn std::error::Error + Send>>
+where
+    ReaderFactory: RangeReaderFactory + Send + 'static + Clone,
+{
     let byte_len = 1 * 4 * 1024;
     let mut buf = bytes::BytesMut::with_capacity(byte_len);
     buf.resize(byte_len, 0);
     let (out_io, in_prov_valid) = mpsc::channel::<Bytes>(10);
-    rclone.new(out_io, start.to_bytes().0 as usize, /*(end.to_bytes().0 - 1) as usize*/0);
+    rclone.new(
+        out_io,
+        start.to_bytes().0 as usize,
+        /*(end.to_bytes().0 - 1) as usize*/ 0,
+    );
     let mut reader = ChannelReader {
         in_prov_valid: in_prov_valid,
         remaining_b: None,
     };
-    let mut fout =  {
-        let file_name = PathBuf::from(&d2)
-            .join(".xodus-streaming.msixvc");
+    let mut fout = {
+        let file_name = PathBuf::from(&d2).join(".xodus-streaming.msixvc");
         std::fs::create_dir_all(file_name.parent().to_result("no parent").unwrap()).unwrap();
         File::create(file_name).unwrap()
     };
     let mut written = 0;
     while written < end.0 {
-        // println!("residuent {} / {}", written, end.0);
         let bytes_to_copy = min(buf.len(), ((end.0 - written) * 4096) as usize);
         reader.read_full(&mut buf[..bytes_to_copy]).unwrap();
         prog.cur.fetch_add(bytes_to_copy, Ordering::SeqCst);
@@ -803,51 +815,35 @@ fn fetch_residual_data<ReaderFactory>(start: Pages, end: Pages, rclone: ReaderFa
     }
     drop(fout);
 
-    let file_name = PathBuf::from(&d2)
-        .join(".xodus-streaming.msixvc");
+    let file_name = PathBuf::from(&d2).join(".xodus-streaming.msixvc");
 
     let fin = File::open(file_name).unwrap();
 
     let drive_data_offset = layout.drive_data.start.to_bytes().0;
-    let drive_plain_len = written as u64 *4096 - drive_data_offset;
+    let drive_plain_len = written as u64 * 4096 - drive_data_offset;
 
-    let block_size = 4096;
-    let drive = SyncSubstream::new(
-        fin,
-        drive_data_offset,
-        drive_plain_len,
-    );
+    let drive = SyncSubstream::new(fin, drive_data_offset, drive_plain_len);
 
     let gp = gpt::GptConfig::new()
         .writable(false)
-        .logical_block_size(if block_size == 512 {
-            gpt::disk::LogicalBlockSize::Lb512
-        } else if block_size == 4096 {
-            gpt::disk::LogicalBlockSize::Lb4096
-        } else {
-            todo!("unsupported block_size: {}", block_size)
-        })
-        .open_from_device(drive).unwrap();
+        .logical_block_size(gpt::disk::LogicalBlockSize::Lb4096)
+        .open_from_device(drive)
+        .unwrap();
 
     let (_, part) = gp
         .partitions()
         .iter()
         .find(|(_, part)| part.is_used())
-        .ok_or_else(|| {
-            io::Error::new(ErrorKind::NotFound, "no used GPT partition found")
-        }).unwrap();
+        .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no used GPT partition found"))
+        .unwrap();
 
     let part_start = part.bytes_start(*gp.logical_block_size()).unwrap();
 
     let bridge = gp.take_device().into_inner();
     let partition_offset = drive_data_offset + part_start;
-    let partition_plain_len = written as u64 *4096 - partition_offset;
+    let partition_plain_len = written as u64 * 4096 - partition_offset;
 
-    let mut fs = SyncSubstream::new(
-        bridge,
-        partition_offset,
-        partition_plain_len,
-    );
+    let mut fs = SyncSubstream::new(bridge, partition_offset, partition_plain_len);
 
     let reports = collect_ntfs_stream_layouts(&mut fs).unwrap();
     let mut files = Vec::<(String, u64, u64, u64, bool)>::new();
@@ -867,15 +863,13 @@ fn fetch_residual_data<ReaderFactory>(start: Pages, end: Pages, rclone: ReaderFa
             continue;
         };
 
-        files.push(
-            (
-                report.path.replace("/", "\\"),
-                report.value_length,
-                (partition_offset + start) / 4096,
-                report.value_length.div_ceil(4096),
-                report.path.to_ascii_lowercase().ends_with(".exe"),
-            ),
-        );
+        files.push((
+            report.path.replace("/", "\\"),
+            report.value_length,
+            (partition_offset + start) / 4096,
+            report.value_length.div_ceil(4096),
+            report.path.to_ascii_lowercase().ends_with(".exe"),
+        ));
     }
 
     files.sort_by_key(|(_, _, start, _, _)| *start);
@@ -1109,7 +1103,7 @@ where
                 package_files,
                 progress: Arc::new(RangeProgressManager {
                     registry: std::sync::Mutex::new(Vec::new()),
-                    ntfs_files: std::sync::Mutex::new(Arc::new(Vec::new()))
+                    ntfs_files: std::sync::Mutex::new(Arc::new(Vec::new())),
                 }),
             })
         })()
