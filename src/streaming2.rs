@@ -1,10 +1,7 @@
 use std::cmp::max;
 use std::cmp::min;
 use std::collections::{HashMap, VecDeque};
-use std::fmt::Debug;
 use std::fs::File;
-use std::io;
-use std::io::Error;
 use std::io::ErrorKind;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, Div};
@@ -77,11 +74,11 @@ fn http_reader(
     end: usize,
 ) -> JoinHandle<Result<()>> {
     tokio::spawn(async move {
-        // println!("Fetch for data ({start}/{end})");
         let stall_timeout = Duration::from_secs(5);
         let mut v = start;
         let urls_len: usize = urls.len();
         let mut url_i = 0;
+        let mut error_count = 0;
         let mut stream = start_stream(&c2, &urls[url_i], stall_timeout, v, end).await;
         url_i = (url_i + 1) % urls_len;
         loop {
@@ -98,13 +95,18 @@ fn http_reader(
                 data = b;
             } else {
                 // error
+                error_count += 1;
+                // Do not retry the error for the initial handshake endless for the first bytes e.g. file header
+                if error_count > 10 && v == 0 {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 stream = start_stream(&c2, &urls[url_i], Duration::from_secs(5), v, end).await;
                 url_i = (url_i + 1) % urls_len;
                 continue;
             }
 
             v += data.len();
-            // println!("Received {}Bytes ({v}/{end}) {}%", data.len(), 100f64 * (v - start) as f64 / (end - start) as f64 );
             out_io.send(data).await?;
         }
     })
@@ -789,7 +791,7 @@ where
     rclone.new(
         out_io,
         start.to_bytes().0 as usize,
-        /*(end.to_bytes().0 - 1) as usize*/ 0,
+        (end.to_bytes().0 - 1) as usize,
     );
     let mut reader = ChannelReader {
         in_prov_valid: in_prov_valid,
@@ -834,7 +836,7 @@ where
         .partitions()
         .iter()
         .find(|(_, part)| part.is_used())
-        .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no used GPT partition found"))
+        .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "no used GPT partition found"))
         .unwrap();
 
     let part_start = part.bytes_start(*gp.logical_block_size()).unwrap();
