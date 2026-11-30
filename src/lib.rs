@@ -749,6 +749,21 @@ pub extern "system" fn get_game_versions(
     });
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct VersionToCheck {
+    content_id: String,
+    version_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct IsContentUpdateAvailableBatch {
+    versions_to_check: Vec<VersionToCheck>,
+    update_mode: i32,
+    check_predownload: bool,
+}
+
 use xodus::XBOX_LIVE_PACKAGES_PC;
 pub async fn get_packages_ex(
     client: &reqwest::Client,
@@ -887,6 +902,80 @@ pub async fn get_packages_ex(
     // };
     // Ok(package)
     let r = response.text().await?;
+    Ok(r)
+}
+
+pub async fn check_updates(
+    client: &reqwest::Client,
+    tokens: &TokenManager,
+    content_id: String,
+    version: String,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let Token::Legacy(device_token) = tokens.get_device_sts_token()? else {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "error",
+        )));
+    };
+    let device_token_resp: soap::RequestSecurityTokenResponse =
+        xodus::api::live::exchange_device_token(
+            client,
+            device_token.clone(),
+            "000000004424da1f".to_string(),
+            "scope=service::user.auth.xboxlive.com::MBI_SSL&api-version=2.0&clientid=000000004424da1f".to_owned(),
+            Some(soap::PolicyReference::token_broker()),
+        )
+        .await?;
+
+    let Token::Compact(ms_device_token) = device_token_resp.into() else {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "error",
+        )));
+    };
+
+    let mut auth = XalAuthenticator::new(
+        XalAppParameters {
+            client_id: CLIENT_ID.to_owned(),
+            title_id: None,
+            auth_scopes: vec![],
+            redirect_uri: None,
+            client_secret: None,
+        },
+        xal::XalClientParameters {
+            user_agent: "XAL GRTS 2025.11.20251105.000".to_string(),
+            device_type: DeviceType::WIN32,
+            client_version: "10.0.22621".to_string(),
+            query_display: String::new(),
+        },
+        "RETAIL".to_owned(),
+    );
+
+    let data = auth
+        .get_device_token_rps(ms_device_token.to_owned())
+        .await?;
+
+    let token = auth
+        .get_xsts_token(Some(&data), None, None, "http://update.xboxlive.com")
+        .await?;
+
+    let response = client
+        .post("https://updatepc.xboxlive.com/IsContentUpdateAvailable/Batch")
+        .json(&IsContentUpdateAvailableBatch {
+            versions_to_check: vec![VersionToCheck {
+                content_id: content_id,
+                version_id: version,
+            }],
+            check_predownload: false,
+            update_mode: 2,
+        })
+        .header("x-xbl-contract-version", "3")
+        .header("Authorization", format!("XBL3.0 x={};{}", "-", token.token))
+        .send()
+        .await?;
+
+    let r = response.text().await?;
+    println!("{}", r);
     Ok(r)
 }
 
@@ -1223,4 +1312,12 @@ fn test() {
     // let g = r.1.lock().unwrap();
     // let g = r.0.wait(g).unwrap();
     // drop(g);
+}
+
+#[tokio::test]
+async fn test_pkg() {
+    let c = Client::new();
+    secrets::init_secrets().expect("Unable to initialize credentials");
+    let t = TokenManager::with_keychain_and_memory();
+    check_updates(&c, &t, "7792d9ce-355a-493c-afbd-768f4a77c3b0".to_owned(), "1.26.5203.0.4650c7c5-9163-48e9-9e89-6a5584d9833f".to_owned()).await;
 }
