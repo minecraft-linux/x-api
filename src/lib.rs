@@ -547,7 +547,7 @@ pub struct CProgress {
 pub extern "system" fn get_progress_all(package: *const Package) -> CProgress {
     let package = unsafe { &*package };
     let Ok((c, t)) = package.get_progress(vec![]) else {
-        return CProgress { cur: 0, total: 0 };
+        return CProgress { cur: 0, total: 1 };
     };
     CProgress { cur: c, total: t }
 }

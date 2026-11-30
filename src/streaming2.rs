@@ -498,7 +498,9 @@ impl Package {
         // Ok(())
     }
 
-    fn build_file_map(&self) -> Vec<(XvcRegionHeader, Vec<(String, Pages, u64, u64, bool)>)> {
+    fn build_file_map(
+        &self,
+    ) -> Result<Vec<(XvcRegionHeader, Vec<(String, Pages, u64, u64, bool)>)>> {
         let mut region_headers: &[XvcRegionHeader] = &self.region_headers;
         let mut region_offset = region_headers[0].offset;
         let mut file_map = Vec::new();
@@ -511,6 +513,9 @@ impl Package {
         } else {
             &self.sfiles
         };
+        if csfiles.is_empty() {
+            Err(std::io::Error::other("legacy file requires NTFS fetch"))?;
+        }
         for (i, (entry, bs, _, ps, e)) in csfiles.iter().enumerate() {
             while region_headers.len() > 1 && region_headers[1].first_segment_index as usize <= i {
                 region_headers = &region_headers[1..];
@@ -524,7 +529,7 @@ impl Package {
             region_offset += Pages(ps as u32);
         }
         drop(st);
-        file_map
+        Ok(file_map)
     }
 
     fn build_file_map_for_selector(
@@ -532,7 +537,7 @@ impl Package {
         selectors: Vec<ChunkSelector>,
     ) -> Result<Vec<(XvcRegionHeader, Vec<(String, Pages, u64, u64, bool)>)>> {
         if selectors.is_empty() {
-            return Ok(self.build_file_map());
+            return self.build_file_map();
         }
         let metadata = if let Some(Ok(metadata)) = self
             .package_files
@@ -560,7 +565,7 @@ impl Package {
             }
         }
         let mut file_map = Vec::new();
-        for (region, v) in self.build_file_map() {
+        for (region, v) in self.build_file_map()? {
             for selector in &extra_tags {
                 if match selector {
                     ChunkSelector::Chunk(xvc_region_id) => region.region_id == *xvc_region_id,
@@ -618,10 +623,6 @@ impl Package {
     where
         ReaderFactory: RangeReaderFactory + Send + 'static,
     {
-        // TODO ensure sfiles to be loaded either via segmentation or ntfs
-        // if self.sfiles.is_empty() {
-        //     Err(std::io::Error::other("legacy file requires NTFS"))?;
-        // }
         let hashes = self.hashes.clone();
         let layout = self.xvd_header.layout();
         let header = self.xvd_header.clone();
@@ -748,7 +749,7 @@ impl Package {
     {
         // self.download_ext(reader, None, None, vec![], None).await
         let mut handles = Vec::new();
-        for (region, l) in &self.build_file_map() {
+        for (region, l) in &self.build_file_map()? {
             if l.is_empty() || region.flags.contains(XvcRegionFlags::ON_DEMAND) {
                 continue;
             }
