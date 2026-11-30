@@ -951,15 +951,12 @@ pub async fn run(
 
         let config: Game = quick_xml::de::from_str(&bytes).unwrap();
 
-        Some(
-            config
-                .executable_list
-                .executables
-                .first()
-                .unwrap()
-                .name
-                .clone(),
-        )
+        config
+            .executable_list
+            .executables
+            .first()
+            .map(|r| &r.name)
+            .cloned()
     } else {
         exe
     };
