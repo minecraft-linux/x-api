@@ -118,12 +118,22 @@ fn file_reader(
     start: usize,
     end: usize,
 ) -> JoinHandle<Result<()>> {
+    let mut f = File::open(path).unwrap();
+    let md = f.metadata().unwrap();
+    let l = md.len();
+    if end > l as usize {
+        todo!()
+    }
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut f = File::open(path)?;
+        let end = if end == 0 {
+            l as usize - 1
+        } else {
+            end
+        };
         f.seek(SeekFrom::Start(start as u64))?;
         let mut pos = start;
         assert!(start <= end || end == 0, "{start} {end}");
-        let byte_len = 16 * 4096 * 4096;
+        let byte_len = min(16 * 4096 * 4096, end - start);
         let mut b = VecDeque::with_capacity(32);
         // Now dynamically allocate the queue
         b.push_back(BytesMut::zeroed(byte_len).freeze());
@@ -370,7 +380,7 @@ impl Package {
 
     pub fn dump(&self) {
         println!("package_full_name: {}", self.package_full_name);
-        println!("version: {}", self.xvd_header.package_version);
+        println!("version: {:?}.{:?}", self.xvd_header.package_version, self.xvd_header.pduid);
         println!("pduid: {}", self.xvd_header.pduid);
         println!("uduid: {}", self.xvd_header.uduid);
         println!("vduid: {}", self.xvd_header.vduid);
@@ -1288,7 +1298,7 @@ impl<'t> HashedReader<'t> {
                 hash_bytes_start,
                 // Check correctness
                 data_length.map_or(0, |v| {
-                    (hash_bytes_start + (v.0 as usize).div_ceil(HASH_ENTRIES_IN_PAGE) + 1 /* ensure we always have a long enough hash stream */) * 4096 - 1
+                    hash_bytes_start /* Do not multiply byte offset */ + ((v.0 as usize).div_ceil(HASH_ENTRIES_IN_PAGE) + 1/* Why + 1? */) * 4096 - 1
                 }),
             );
             ChannelReader {
