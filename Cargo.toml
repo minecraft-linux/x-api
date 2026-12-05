@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 aes = "0.9.4"
 bytes = "1.12.1"
+chrono = "0.4.45"
 ctrlc = "3.5.2"
 futures-core = "0.3.34"
 futures-util = "0.3.34"

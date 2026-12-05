@@ -125,11 +125,7 @@ fn file_reader(
         todo!()
     }
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let end = if end == 0 {
-            l as usize - 1
-        } else {
-            end
-        };
+        let end = if end == 0 { l as usize - 1 } else { end };
         f.seek(SeekFrom::Start(start as u64))?;
         let mut pos = start;
         assert!(start <= end || end == 0, "{start} {end}");
@@ -380,7 +376,10 @@ impl Package {
 
     pub fn dump(&self) {
         println!("package_full_name: {}", self.package_full_name);
-        println!("version: {:?}.{:?}", self.xvd_header.package_version, self.xvd_header.pduid);
+        println!(
+            "version: {:?}.{:?}",
+            self.xvd_header.package_version, self.xvd_header.pduid
+        );
         println!("pduid: {}", self.xvd_header.pduid);
         println!("uduid: {}", self.xvd_header.uduid);
         println!("vduid: {}", self.xvd_header.vduid);

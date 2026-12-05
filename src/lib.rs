@@ -2,24 +2,27 @@ use std::{
     ffi::{CStr, CString, c_char},
     hash::Hash,
     mem::ManuallyDrop,
-    ops::Deref,
+    ops::{Deref, Sub},
     process::exit,
     ptr::null,
     str::FromStr,
     sync::{Arc, Condvar, Mutex},
     thread::sleep,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
+use aes::cipher::common::rand_core::SeedableRng;
+use chrono::Utc;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::{sync::mpsc::error::TryRecvError, task::LocalSet};
 use xodus::{
+    api::live::exchange_device_token,
     auth::do_sisu,
     models::{
         live::{DAProperty, ExchangeUserTokenOutcome},
         packagespc::{PackageDetails, PackageResponse},
-        secrets::Token,
+        secrets::{LegacyToken, Token},
         soap,
     },
     secrets,
@@ -86,11 +89,6 @@ pub extern "system" fn destroy_package(package: *const Package) {
     drop(unsafe { Arc::from_raw(package) });
 }
 
-// #[unsafe(no_mangle)]
-// pub extern "system" fn fetch_license(package: *const Package) {
-//     drop(unsafe { Arc::from_raw(package) });
-// }
-
 #[derive(Serialize, Deserialize)]
 pub struct Device {
     sts: xodus::models::secrets::LegacyToken,
@@ -152,24 +150,6 @@ impl User {
             username: u.username,
             sts: lt,
         })
-    }
-}
-
-struct DeviceUser {
-    device: Device,
-    user: User,
-}
-
-impl DeviceUser {
-    fn fill(&self, mgr: &TokenManager) -> Result<(), xodus::tokens::store::TokenStoreError> {
-        self.device.fill(mgr)?;
-        self.user.fill(mgr)
-    }
-
-    fn from(mgr: &TokenManager) -> Result<DeviceUser, xodus::tokens::store::TokenStoreError> {
-        let d = Device::from(mgr)?;
-        let u = User::from(mgr)?;
-        Ok(DeviceUser { device: d, user: u })
     }
 }
 
@@ -364,6 +344,131 @@ pub extern "system" fn user_webview_submit(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn device_refresh(
+    runtime: *const Runtime,
+    device: *const Device,
+    force_refresh: bool,
+    ucontext: u64,
+    success: unsafe extern "system" fn(u64, *const Device),
+    failure: unsafe extern "system" fn(u64, error: *const c_char),
+) {
+    match (|| -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
+        let tokens = TokenManager::with_memory();
+        let tokens2 = TokenManager::with_memory();
+        let create_new = device.is_null();
+        if !create_new {
+            let cdevice = unsafe { &*device };
+            let issued = chrono::DateTime::parse_from_rfc3339(&cdevice.sts.lifetime.created)?;
+            let issued = SystemTime::from(issued);
+            let expires = chrono::DateTime::parse_from_rfc3339(&cdevice.sts.lifetime.expires)?;
+            let expires = SystemTime::from(expires);
+            let du = expires.duration_since(issued)?;
+            let now = SystemTime::now();
+            match now.duration_since(issued) {
+                Ok(dur) => {
+                    if dur.ge(&Duration::from_hours(24 * 7)) || force_refresh {
+                        cdevice.fill(&tokens)?;
+                        cdevice.fill(&tokens2)?;
+                        if dur.ge(&du) {
+                            tokens.remove_persistent()?;
+                            tokens2.remove_persistent()?;
+                        }
+                    } else {
+                        unsafe { success(ucontext, null()) };
+                        return Ok(());
+                    }
+                }
+                Err(_) => {
+                    // refresh
+                }
+            }
+        }
+        let runtime = unsafe { &*runtime };
+        let client = runtime.client.clone();
+        let client2 = runtime.client.clone();
+        runtime.tokio.spawn(async move {
+            match tokio::spawn(async move {
+                match (async || -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
+                    ensure_device_credentials(&client, &tokens).await;
+                    let Token::Legacy(lt) = tokens.get_device_sts_token()? else {
+                        panic!()
+                    };
+                    // token test
+                    xodus::api::live::exchange_device_token(
+                            &client,
+                            lt.clone(),
+                            "000000004424da1f".to_string(),
+                            "scope=service::user.auth.xboxlive.com::MBI_SSL&api-version=2.0&clientid=000000004424da1f".to_owned(),
+                            Some(soap::PolicyReference::token_broker()),
+                        )
+                        .await?;
+
+                    let d = Device::from(&tokens)?;
+                    if d.sts.token != lt.token || create_new {
+                        unsafe {
+                            success(
+                                ucontext,
+                                Arc::into_raw(Arc::new(d)),
+                            )
+                        }
+                    } else {
+                        unsafe {
+                            success(
+                                ucontext,
+                                null(),
+                            )
+                        }
+                    }
+                    Ok(())
+                })().await {
+                    Ok(_) => {},
+                    Err(_) => {
+                        tokens.remove_persistent().unwrap();
+                        ensure_device_credentials(&client, &tokens).await;
+                        unsafe {
+                            success(
+                                ucontext,
+                                Device::from(&tokens).map_or_default(|d| Arc::into_raw(Arc::new(d))),
+                            )
+                        }
+                    },
+                }
+            })
+            .await
+            {
+                Ok(_) => {},
+                Err(_) => {
+                    match tokio::spawn(async move {
+                        tokens2.remove_persistent().unwrap();
+                        ensure_device_credentials(&client2, &tokens2).await;
+                        unsafe {
+                            success(
+                                ucontext,
+                                Device::from(&tokens2).map_or_default(|d| Arc::into_raw(Arc::new(d))),
+                            )
+                        }
+                    }).await {
+                        Ok(_) => {},
+                        Err(_) => unsafe { failure(ucontext, c"Critical Failure".as_ptr()) },
+                    }
+                },
+            }
+        });
+        Ok(())
+    })() {
+        Ok(_) => {}
+        Err(e) => unsafe {
+            failure(
+                ucontext,
+                CString::new(e.to_string())
+                    .unwrap_or_else(|_| c"Unknown Error".to_owned())
+                    .as_ptr(),
+            )
+        },
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn user_refresh(
     runtime: *const Runtime,
     device: *const Device,
@@ -408,12 +513,10 @@ pub extern "system" fn user_refresh(
     }
     };
 
-    let mut scopes = vec![(
+    let scopes = vec![(
         USER_AUTH_SCOPE.to_string(),
         Some(soap::PolicyReference::token_broker()),
     )];
-
-    // scopes.push(("http://Passport.NET/tb".to_string(), None));
 
     let runtime = unsafe { &*runtime };
     let client = runtime.client.clone();
@@ -1319,5 +1422,11 @@ async fn test_pkg() {
     let c = Client::new();
     secrets::init_secrets().expect("Unable to initialize credentials");
     let t = TokenManager::with_keychain_and_memory();
-    check_updates(&c, &t, "7792d9ce-355a-493c-afbd-768f4a77c3b0".to_owned(), "1.26.5203.0.4650c7c5-9163-48e9-9e89-6a5584d9833f".to_owned()).await;
+    check_updates(
+        &c,
+        &t,
+        "98bd2335-9b01-4e4c-bd05-ccc01614078b".to_owned(),
+        "1.26.7026.0.3006d31b-5add-4522-998f-a517b1578301".to_owned(),
+    )
+    .await;
 }
