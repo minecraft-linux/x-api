@@ -11,23 +11,19 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+mod xbox_utils;
 use aes::cipher::common::rand_core::SeedableRng;
 use chrono::Utc;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::{sync::mpsc::error::TryRecvError, task::LocalSet};
 use xodus::{
-    api::live::exchange_device_token,
-    auth::do_sisu,
-    models::{
+    api::{live::exchange_device_token, xbox::{authenticate_xbox_user, request_xsts_token}}, auth::do_sisu, models::{
         live::{DAProperty, ExchangeUserTokenOutcome},
         packagespc::{PackageDetails, PackageResponse},
         secrets::{LegacyToken, Token},
         soap,
-    },
-    secrets,
-    tokens::{TokenManager, device::ensure_device_credentials},
-    xal::{
+    }, secrets, tokens::{TokenManager, device::ensure_device_credentials}, xal::{
         self, DeviceType, XalAppParameters, XalAuthenticator,
         oauth2::{AccessToken, EmptyExtraTokenFields},
         response,
@@ -121,6 +117,7 @@ pub struct User {
     puid: String,
     username: String,
     sts: xodus::models::secrets::LegacyToken,
+    xuid: Option<String>
 }
 
 impl User {
@@ -139,7 +136,7 @@ impl User {
         )
     }
 
-    fn from(mgr: &TokenManager) -> Result<User, xodus::tokens::store::TokenStoreError> {
+    fn from(mgr: &TokenManager, xuid: Option<String>) -> Result<User, xodus::tokens::store::TokenStoreError> {
         let u = mgr.get_user()?;
         let t = mgr.get_user_sts_token()?;
         let Token::Legacy(lt) = t else {
@@ -149,6 +146,7 @@ impl User {
             puid: u.puid,
             username: u.username,
             sts: lt,
+            xuid: xuid,
         })
     }
 }
@@ -285,7 +283,7 @@ pub extern "system" fn device_release(user: *const Device) {
 pub extern "system" fn get_user_key_chain() -> *const User {
     secrets::init_secrets().expect("Unable to initialize credentials");
     let def_store = TokenManager::with_keychain_and_memory();
-    User::from(&def_store).map_or_default(|d| Arc::into_raw(Arc::new(d)))
+    User::from(&def_store, None).map_or_default(|d| Arc::into_raw(Arc::new(d)))
 }
 
 #[unsafe(no_mangle)]
@@ -296,6 +294,19 @@ pub extern "system" fn user_export(
 ) {
     let serialized = CString::new(serde_json::to_string(unsafe { &*user }).unwrap()).unwrap();
     unsafe { callback(context, serialized.as_ptr()) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn user_xuid(
+    user: *const User,
+    context: u64,
+    callback: unsafe extern "system" fn(context: u64, xuid: *const c_char),
+) {
+    if let Some(Ok(xuid)) = unsafe { &*user }.xuid.as_ref().cloned().map(CString::new) {
+        unsafe { callback(context, xuid.as_ptr()) };
+    } else {
+        unsafe { callback(context, null()) };
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -485,8 +496,10 @@ pub extern "system" fn user_refresh(
 ) {
     let tokens = TokenManager::with_memory();
     unsafe { &*device }.fill(&tokens).unwrap();
+    let mut xuid = None;
     if !user.is_null() {
         unsafe { &*user }.fill(&tokens).unwrap();
+        xuid = unsafe { &*user }.xuid.as_ref().cloned();
     }
 
     let token = tokens.get_device_sts_token().unwrap();
@@ -513,10 +526,14 @@ pub extern "system" fn user_refresh(
     }
     };
 
-    let scopes = vec![(
+    let mut scopes = vec![(
         USER_AUTH_SCOPE.to_string(),
         Some(soap::PolicyReference::token_broker()),
     )];
+    if !user.is_null() {
+        // sts token refresh
+        scopes.push(("http://Passport.NET/tb".to_string(), None));
+    }
 
     let runtime = unsafe { &*runtime };
     let client = runtime.client.clone();
@@ -614,25 +631,43 @@ pub extern "system" fn user_refresh(
                 _ => unreachable!("Only responses are handled"),
             };
 
-            match final_token {
-                Token::Legacy(legacy_token) => println!("legacy {}", legacy_token.token),
-                Token::Compact(c) => println!("compact {c}"),
-            }
+            let compact_token = match final_token {
+                Token::Legacy(legacy_token) => unimplemented!("legacy {}", legacy_token.token),
+                Token::Compact(c) => c,
+            };
 
-            tokens
-                .save_user(&xodus::models::secrets::User {
-                    puid: user_data.as_ref().unwrap().puid.clone(),
-                    username: user_data.as_ref().unwrap().username.clone(),
-                })
-                .unwrap();
-            tokens
+            if let Some(user_data) = &user_data {
+                tokens
+                    .save_user(&xodus::models::secrets::User {
+                        puid: user_data.puid.clone(),
+                        username: user_data.username.clone(),
+                    })
+                    .unwrap();
+                tokens
                 .save_user_token(
                     "http://Passport.NET/STS".to_string(),
                     Token::Legacy(user_token),
                 )
                 .unwrap();
+            }
 
-            let result = User::from(&tokens).map_or_default(|d| Arc::into_raw(Arc::new(d)));
+            if xuid == None {
+                // fetch xuid
+                if let Ok(resp) = authenticate_xbox_user(&client, compact_token)
+                    .await {
+                    // Workaround hidden xid claim in xodus authenticate_xbox_user
+                    if let Ok(xsts) = request_xsts_token(&client, resp.token, "http://xboxlive.com").await {
+                        if let Ok(users) = xbox_utils::fetch_me(&client, &xodus::api::xbox::get_xsts_auth_header(xsts)).await {
+                            xuid = users.keys().next().cloned();
+                        }
+                    }
+                }
+                if xuid == None {
+                    println!("Failed to fetch xuid...")
+                }
+            }
+
+            let result = User::from(&tokens, xuid).map_or_default(|d| Arc::into_raw(Arc::new(d)));
 
             unsafe { success(ucontext, result) };
             return;
