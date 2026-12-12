@@ -18,12 +18,20 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::{sync::mpsc::error::TryRecvError, task::LocalSet};
 use xodus::{
-    api::{live::exchange_device_token, xbox::{authenticate_xbox_user, request_xsts_token}}, auth::do_sisu, models::{
+    api::{
+        live::exchange_device_token,
+        xbox::{authenticate_xbox_user, request_xsts_token},
+    },
+    auth::do_sisu,
+    models::{
         live::{DAProperty, ExchangeUserTokenOutcome},
         packagespc::{PackageDetails, PackageResponse},
         secrets::{LegacyToken, Token},
         soap,
-    }, secrets, tokens::{TokenManager, device::ensure_device_credentials}, xal::{
+    },
+    secrets,
+    tokens::{TokenManager, device::ensure_device_credentials},
+    xal::{
         self, DeviceType, XalAppParameters, XalAuthenticator,
         oauth2::{AccessToken, EmptyExtraTokenFields},
         response,
@@ -117,7 +125,7 @@ pub struct User {
     puid: String,
     username: String,
     sts: xodus::models::secrets::LegacyToken,
-    xuid: Option<String>
+    xuid: Option<String>,
 }
 
 impl User {
@@ -136,7 +144,10 @@ impl User {
         )
     }
 
-    fn from(mgr: &TokenManager, xuid: Option<String>) -> Result<User, xodus::tokens::store::TokenStoreError> {
+    fn from(
+        mgr: &TokenManager,
+        xuid: Option<String>,
+    ) -> Result<User, xodus::tokens::store::TokenStoreError> {
         let u = mgr.get_user()?;
         let t = mgr.get_user_sts_token()?;
         let Token::Legacy(lt) = t else {
@@ -644,20 +655,26 @@ pub extern "system" fn user_refresh(
                     })
                     .unwrap();
                 tokens
-                .save_user_token(
-                    "http://Passport.NET/STS".to_string(),
-                    Token::Legacy(user_token),
-                )
-                .unwrap();
+                    .save_user_token(
+                        "http://Passport.NET/STS".to_string(),
+                        Token::Legacy(user_token),
+                    )
+                    .unwrap();
             }
 
             if xuid == None {
                 // fetch xuid
-                if let Ok(resp) = authenticate_xbox_user(&client, compact_token)
-                    .await {
+                if let Ok(resp) = authenticate_xbox_user(&client, compact_token).await {
                     // Workaround hidden xid claim in xodus authenticate_xbox_user
-                    if let Ok(xsts) = request_xsts_token(&client, resp.token, "http://xboxlive.com").await {
-                        if let Ok(users) = xbox_utils::fetch_me(&client, &xodus::api::xbox::get_xsts_auth_header(xsts)).await {
+                    if let Ok(xsts) =
+                        request_xsts_token(&client, resp.token, "http://xboxlive.com").await
+                    {
+                        if let Ok(users) = xbox_utils::fetch_me(
+                            &client,
+                            &xodus::api::xbox::get_xsts_auth_header(xsts),
+                        )
+                        .await
+                        {
                             xuid = users.keys().next().cloned();
                         }
                     }
