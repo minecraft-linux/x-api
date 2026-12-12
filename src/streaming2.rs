@@ -1296,7 +1296,7 @@ impl<'t> HashedReader<'t> {
                 hash_io,
                 hash_bytes_start,
                 data_length.map_or(0, |v| {
-                    hash_bytes_start /* Do not multiply byte offset */ + ((hash_pages_l1_index /* the skipped hashed page count */ + v.0 as usize /* the actual data pages that needs hashs */).div_ceil(HASH_ENTRIES_IN_PAGE) ) * 4096 - 1
+                    hash_bytes_start /* Do not multiply byte offset */ + ((v.0 as usize).div_ceil(HASH_ENTRIES_IN_PAGE) + 1/* Why + 1? */) * 4096 - 1
                 }),
             );
             ChannelReader {
