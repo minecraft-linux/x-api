@@ -40,6 +40,6 @@ jobs:
         with:
           name: x-api-${{ matrix.target }}
           path:
-            target/release/libx_api.*
-            !target/release/libx_api.d
+            target/release/*
+            !target/release/*/**/*
           if-no-files-found: error
