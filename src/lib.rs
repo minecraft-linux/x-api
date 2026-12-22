@@ -1,9 +1,11 @@
+use core::slice;
 use std::{
     ffi::{CStr, CString, c_char},
     hash::Hash,
+    io::pipe,
     mem::ManuallyDrop,
-    ops::{Deref, Sub},
-    process::exit,
+    ops::{Deref, Index, Sub},
+    process::{Stdio, exit},
     ptr::null,
     str::FromStr,
     sync::{Arc, Condvar, Mutex},
@@ -16,7 +18,7 @@ use aes::cipher::common::rand_core::SeedableRng;
 use chrono::Utc;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tokio::{sync::mpsc::error::TryRecvError, task::LocalSet};
+use tokio::{io::AsyncReadExt, sync::mpsc::error::TryRecvError, task::LocalSet};
 use xodus::{
     api::{
         live::exchange_device_token,
@@ -729,10 +731,10 @@ use tempfile::{tempdir, tempfile, tempfile_in};
 use tokio::fs::{File, OpenOptions};
 use tokio::process::Command;
 
-#[cfg(target_os = "linux")]
-fn make_temp_file(_folder: &str) -> std::io::Result<std::fs::File> {
-    let fd = memfd_create("xodus", MemfdFlags::CLOEXEC).map_err(std::io::Error::from)?;
-    Ok(std::fs::File::from(fd))
+#[cfg(target_os = "macos")]
+struct MemDisk {
+    mount_dir: String,
+    device: String,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -744,83 +746,97 @@ fn make_temp_file(folder: &str) -> std::io::Result<std::fs::File> {
     }
 }
 
-#[cfg(target_os = "macos")]
-async fn prepare(lfiles: &HashMap<String, SegmentFile>) -> (impl AsyncFnOnce(), String) {
-    let disk_size: u64 = lfiles
-        .iter()
-        .filter(|f| f.1.keep_encrypted)
-        .map(|f| f.1.length + 4 * PAGE_SIZE as u64)
-        .reduce(|o, s| o + s)
+impl MemDisk {
+    pub async fn new(lfiles: &HashMap<String, SegmentFile>) -> Self {
+        let disk_size: u64 = lfiles
+            .iter()
+            .filter(|f| f.1.keep_encrypted)
+            .map(|f| f.1.length + 4 * PAGE_SIZE as u64)
+            .reduce(|o, s| o + s)
+            .unwrap();
+
+        let device_s = String::from_utf8(
+            Command::new("/usr/bin/hdiutil")
+                .arg("attach")
+                .arg("-nomount")
+                .arg(format!("ram://{}", disk_size.div_ceil(256)))
+                .output()
+                .await
+                .unwrap()
+                .stdout,
+        )
         .unwrap();
 
-    let device_s = String::from_utf8(
-        Command::new("/usr/bin/hdiutil")
-            .arg("attach")
-            .arg("-nomount")
-            .arg(format!("ram://{}", disk_size.div_ceil(256)))
-            .output()
+        let device = device_s.trim();
+
+        let vol = uuid::Uuid::new_v4().to_string();
+
+        let fmt = Command::new("/sbin/newfs_hfs")
+            .arg("-v")
+            .arg(vol)
+            .arg(device)
+            .status()
             .await
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
+            .unwrap();
+        assert!(fmt.success());
 
-    let device = device_s.trim();
+        let mount_dir_obj = tempdir().unwrap();
+        let mount_dir = mount_dir_obj.path().to_str().unwrap();
 
-    let vol = uuid::Uuid::new_v4().to_string();
+        let mnt = Command::new("/sbin/mount")
+            .arg("-t")
+            .arg("hfs")
+            .arg("-o")
+            .arg("nobrowse")
+            .arg("-v")
+            .arg(device)
+            .arg(mount_dir)
+            .status()
+            .await
+            .unwrap();
+        assert!(mnt.success());
+        let mount_dir_cl = mount_dir.to_string();
+        let device_cl = device.to_string();
 
-    let fmt = Command::new("/sbin/newfs_hfs")
-        .arg("-v")
-        .arg(vol)
-        .arg(device)
-        .status()
-        .await
-        .unwrap();
-    assert!(fmt.success());
+        MemDisk {
+            mount_dir: mount_dir_cl,
+            device: device_cl,
+        }
+    }
 
-    let mount_dir_obj = tempdir().unwrap();
-    let mount_dir = mount_dir_obj.path().to_str().unwrap();
+    pub async fn cleanup(&self) {
+        let mnt = Command::new("/sbin/umount")
+            .arg("-f")
+            .arg(&self.mount_dir)
+            .status()
+            .await
+            .unwrap();
+        assert!(mnt.success());
 
-    let mnt = Command::new("/sbin/mount")
-        .arg("-t")
-        .arg("hfs")
-        .arg("-o")
-        .arg("nobrowse")
-        .arg("-v")
-        .arg(device)
-        .arg(mount_dir)
-        .status()
-        .await
-        .unwrap();
-    assert!(mnt.success());
-    let mount_dir_cl = mount_dir.to_string();
-    let device_cl = device.to_string();
-    (
-        async move || {
-            let mnt = Command::new("/sbin/umount")
-                .arg("-f")
-                .arg(mount_dir_cl)
-                .status()
-                .await
-                .unwrap();
-            assert!(mnt.success());
+        let mnt = Command::new("/usr/bin/hdiutil")
+            .arg("detach")
+            .arg("-force")
+            .arg(&self.device)
+            .status()
+            .await
+            .unwrap();
+        assert!(mnt.success());
+    }
 
-            let mnt = Command::new("/usr/bin/hdiutil")
-                .arg("detach")
-                .arg("-force")
-                .arg(&device_cl)
-                .status()
-                .await
-                .unwrap();
-            assert!(mnt.success());
-        },
-        mount_dir.to_owned(),
-    )
-}
+    #[cfg(target_os = "linux")]
+    fn make_temp_file(&self) -> std::io::Result<std::fs::File> {
+        let fd = memfd_create("xodus", MemfdFlags::CLOEXEC).map_err(std::io::Error::from)?;
+        Ok(std::fs::File::from(fd))
+    }
 
-#[cfg(not(target_os = "macos"))]
-async fn prepare(_lfiles: &HashMap<String, SegmentFile>) -> (impl AsyncFnOnce(), String) {
-    (async || {}, "".to_owned())
+    #[cfg(not(target_os = "linux"))]
+    fn make_temp_file(&self) -> std::io::Result<std::fs::File> {
+        if self.mount_dir.is_empty() {
+            tempfile()
+        } else {
+            tempfile_in(&self.mount_dir)
+        }
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -1150,20 +1166,20 @@ pub extern "system" fn run_game(
     if !device.is_null() {
         unsafe { &*device }.fill(&tokens).unwrap();
         env.insert(
-            "XODUS_DEVICE",
+            "XODUS_DEVICE".to_owned(),
             serde_json::to_string(unsafe { &*device }).unwrap(),
         );
     }
     if !suser.is_null() {
         unsafe { &*suser }.fill(&tokens).unwrap();
         env.insert(
-            "XODUS_S_USER",
+            "XODUS_S_USER".to_owned(),
             serde_json::to_string(unsafe { &*suser }).unwrap(),
         );
     }
     if !xuser.is_null() {
         env.insert(
-            "XODUS_X_USER",
+            "XODUS_X_USER".to_owned(),
             serde_json::to_string(unsafe { &*xuser }).unwrap(),
         );
     }
@@ -1171,21 +1187,102 @@ pub extern "system" fn run_game(
     let source = unsafe { CStr::from_ptr(source).to_string_lossy().to_string() };
     let wine = unsafe { CStr::from_ptr(wine).to_string_lossy().to_string() };
 
-    let r = runtime
-        .tokio
-        .block_on(async move { run(&client, &tokens, source, wine, None, None, env).await });
-    if r == ExitCode::SUCCESS { 0 } else { 1 }
+    let r = runtime.tokio.block_on(async move {
+        run_game_async_impl(&client, &tokens, source, wine, None, None, env, 0, None).await
+    });
+    match r {
+        Ok(_) => {
+            eprintln!("wine completed");
+            0
+        }
+        Err(err) => {
+            eprintln!("wine failed {}", err);
+            1
+        }
+    }
 }
 
-pub async fn run(
+#[unsafe(no_mangle)]
+pub extern "system" fn run_game_async(
+    runtime: *const Runtime,
+    device: *const Device,
+    suser: *const User,
+    xuser: *const User,
+    source: *const c_char,
+    wine: *const c_char,
+    env_json: *const c_char,
+    user: u64,
+    write_log: Option<unsafe extern "system" fn(u64, log: *const c_char, len: u64)>,
+    success: unsafe extern "system" fn(u64),
+    failure: unsafe extern "system" fn(u64, error: *const c_char),
+) {
+    let runtime = unsafe { &*runtime };
+    let client = runtime.client.clone();
+    let tokens = TokenManager::with_memory();
+    let mut env: HashMap<String, String> =
+        serde_json::from_str(unsafe { &CStr::from_ptr(env_json).to_str().unwrap() }).unwrap();
+    if !device.is_null() {
+        unsafe { &*device }.fill(&tokens).unwrap();
+        env.insert(
+            "XODUS_DEVICE".to_owned(),
+            serde_json::to_string(unsafe { &*device }).unwrap(),
+        );
+    }
+    if !suser.is_null() {
+        unsafe { &*suser }.fill(&tokens).unwrap();
+        env.insert(
+            "XODUS_S_USER".to_owned(),
+            serde_json::to_string(unsafe { &*suser }).unwrap(),
+        );
+    }
+    if !xuser.is_null() {
+        env.insert(
+            "XODUS_X_USER".to_owned(),
+            serde_json::to_string(unsafe { &*xuser }).unwrap(),
+        );
+    }
+
+    let source = unsafe { CStr::from_ptr(source).to_string_lossy().to_string() };
+    let wine = unsafe { CStr::from_ptr(wine).to_string_lossy().to_string() };
+
+    let _ = runtime.tokio.spawn(async move {
+        let wh = tokio::spawn(async move {
+            let code = run_game_async_impl(
+                &client, &tokens, source, wine, None, None, env, user, write_log,
+            )
+            .await;
+            match code {
+                Ok(()) => unsafe { success(user) },
+                Err(e) => unsafe {
+                    failure(
+                        user,
+                        CString::new(e.to_string())
+                            .ok()
+                            .unwrap_or(c"Unknown error".to_owned())
+                            .as_ptr(),
+                    )
+                },
+            }
+        })
+        .await;
+        match wh {
+            Ok(_) => { /* already handled */ }
+            Err(_) => unsafe { failure(user, c"Unexpected failure".as_ptr()) },
+        }
+    });
+}
+
+pub async fn run_game_async_impl(
     client: &reqwest::Client,
     tokens: &TokenManager,
     source: String,
     wine: String,
     exe: Option<String>,
     market: Option<String>,
-    env: HashMap<&str, String>,
-) -> ExitCode {
+    env: HashMap<String, String>,
+    user: u64,
+    write_log: Option<unsafe extern "system" fn(u64, log: *const c_char, len: u64)>,
+) -> Result<(), Box<dyn std::error::Error + Send>> {
     let exe = if let Ok(mut fs) =
         tokio::fs::File::open(Path::new(&source).join("MicrosoftGame.config")).await
     {
@@ -1250,7 +1347,7 @@ pub async fn run(
     .await;
     if let Err(err) = license {
         eprintln!("{}", err);
-        return ExitCode::FAILURE;
+        return Err(Box::new(std::io::Error::other(err)));
     }
     let (key, game_splicense) = license.unwrap();
     if game_splicense.content_keys.len() != 1 {
@@ -1258,23 +1355,25 @@ pub async fn run(
             "unexpected number of content keys {}",
             game_splicense.content_keys.len()
         );
-        return ExitCode::FAILURE;
+        return Err(Box::new(std::io::Error::other(
+            "unexpected number of content keys",
+        )));
     }
     let Some((_, content_key)) = game_splicense.content_keys.into_iter().next() else {
-        return ExitCode::FAILURE;
+        return Err(Box::new(std::io::Error::other("no content key found")));
     };
 
     let full_key = content_key.unpack(&key).expect("failed to unpack");
 
     let mut fds = vec![];
 
-    let (cleanup, mount_dir) = prepare(&lfiles).await;
+    let mem_disk = MemDisk::new(&lfiles).await;
 
     for file in &lfiles {
         if !file.1.keep_encrypted {
             continue;
         }
-        let mut game_exe = File::from_std(make_temp_file(&mount_dir).unwrap());
+        let mut game_exe = File::from_std(mem_disk.make_temp_file().unwrap());
 
         let source_path = out.join(file.0.replace("\\", "/"));
 
@@ -1330,34 +1429,98 @@ pub async fn run(
 
     let Some(nt_entry) = nt_entry else {
         eprintln!("Could not find .exe");
-        return ExitCode::FAILURE;
+        return Err(Box::new(std::io::Error::other("Could not find .exe")));
     };
 
-    let mut wn = Command::new(wine)
+    let mut command_builder = Command::new(wine);
+    command_builder
         .arg(nt_entry)
         .env("WINE_EXE_FILE_MAP", env_value)
-        .envs(env)
-        .spawn()
-        .unwrap();
+        .envs(env);
 
-    let pid = wn.id().unwrap();
+    match write_log {
+        Some(write_log) => {
+            let (reader, writer) = pipe().unwrap();
+            let writer_err = writer.try_clone().unwrap();
 
-    let status = wn.wait().await.unwrap();
+            command_builder.stdout(writer).stderr(writer_err);
 
-    // cleanup().await;
-    // 1. Create a LocalSet context tracker
-    // let local = LocalSet::new();
-    // 2. Run your non-Send asynchronous tasks inside the LocalSet loop
-    // local.run_until(async move{
-    //     // tokio::task::spawn_local handles non-Send futures safely!
-    //     let handle = tokio::task::spawn_local(async move {
-    //         cleanup().await;
-    //     });
+            let std_file = std::fs::File::from(std::os::fd::OwnedFd::from(reader));
+            let mut async_reader = File::from_std(std_file);
 
-    //     handle.await.unwrap()
-    // }).await;
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let mut p = 0;
+                loop {
+                    let Ok(n) = async_reader.read(&mut buf[p..]).await else {
+                        break;
+                    };
+                    let line_length = p + buf[p..p + n].iter().take_while(|e| **e != 10).count();
+                    if line_length < p + n {
+                        let to_send = &buf[..line_length];
+                        unsafe {
+                            write_log(
+                                user,
+                                to_send.as_ptr() as *const c_char,
+                                to_send.len() as u64,
+                            )
+                        }
+                        buf.copy_within(line_length + 1..p + n, 0);
+                        p = p + n - line_length - 1;
+                    } else if p + n == buf.len() {
+                        let to_send = &buf;
+                        unsafe {
+                            write_log(
+                                user,
+                                to_send.as_ptr() as *const c_char,
+                                to_send.len() as u64,
+                            )
+                        }
+                        p = 0;
+                    } else {
+                        // line buffer
+                        p += n;
+                    }
+                }
+                let to_send = &buf[..p];
+                unsafe {
+                    write_log(
+                        user,
+                        to_send.as_ptr() as *const c_char,
+                        to_send.len() as u64,
+                    )
+                }
+            });
+        }
+        None => {}
+    }
 
-    ExitCode::from(status.code().map(|c| c as u8).unwrap_or(0))
+    let mut wn = match command_builder.spawn() {
+        Ok(x) => x,
+        Err(e) => return Err(Box::new(std::io::Error::other(e))),
+    };
+
+    let status = match wn.wait().await {
+        Ok(x) => x,
+        Err(e) => return Err(Box::new(std::io::Error::other(e))),
+    };
+
+    mem_disk.cleanup().await;
+
+    if status.success() {
+        Ok(())
+    } else {
+        match status.code() {
+            Some(code) => Err(Box::new(std::io::Error::other(format!(
+                "Exited with status code: {code}"
+            )))),
+            None => {
+                return Err(Box::new(std::io::Error::other(
+                    "Process terminated by signal",
+                )));
+            }
+        }
+    }
 }
 
 mod license;
