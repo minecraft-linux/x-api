@@ -39,5 +39,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: x-api-${{ matrix.target }}
-          path: target/release/
+          path:
+            target/release/libx_api.*
+            !target/release/libx_api.d
           if-no-files-found: error
