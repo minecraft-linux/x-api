@@ -731,22 +731,13 @@ use tempfile::{tempdir, tempfile, tempfile_in};
 use tokio::fs::{File, OpenOptions};
 use tokio::process::Command;
 
-#[cfg(target_os = "macos")]
 struct MemDisk {
     mount_dir: String,
     device: String,
 }
 
-#[cfg(not(target_os = "linux"))]
-fn make_temp_file(folder: &str) -> std::io::Result<std::fs::File> {
-    if folder.is_empty() {
-        tempfile()
-    } else {
-        tempfile_in(folder)
-    }
-}
-
 impl MemDisk {
+    #[cfg(target_os = "macos")]
     pub async fn new(lfiles: &HashMap<String, SegmentFile>) -> Self {
         let disk_size: u64 = lfiles
             .iter()
@@ -804,6 +795,15 @@ impl MemDisk {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
+    pub async fn new(_: &HashMap<String, SegmentFile>) -> Self {
+        MemDisk {
+            mount_dir: "".to_owned(),
+            device: "".to_owned(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     pub async fn cleanup(&self) {
         let mnt = Command::new("/sbin/umount")
             .arg("-f")
@@ -822,6 +822,9 @@ impl MemDisk {
             .unwrap();
         assert!(mnt.success());
     }
+
+    #[cfg(not(target_os = "macos"))]
+    pub async fn cleanup(&self) {}
 
     #[cfg(target_os = "linux")]
     fn make_temp_file(&self) -> std::io::Result<std::fs::File> {
