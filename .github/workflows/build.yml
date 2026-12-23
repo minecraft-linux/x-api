@@ -41,5 +41,4 @@ jobs:
           name: x-api-${{ matrix.target }}
           path:
             target/release/*
-            !target/release/*/**/*
           if-no-files-found: error
