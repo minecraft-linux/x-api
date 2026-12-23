@@ -39,6 +39,8 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: x-api-${{ matrix.target }}
-          path:
-            target/release/*
+          path: |
+            target/release/*.so
+            target/release/*.dylib
+            target/release/*.dll
           if-no-files-found: error
