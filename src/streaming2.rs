@@ -242,7 +242,7 @@ where
 {
     let mut hash_reader = HashedReader::new(
         reader,
-        &[0u8; 0],
+        upper_hashs,
         &layout,
         layout.hash_tree.start + lower_level.page_range.start,
         Some(lower_level.page_range.end - lower_level.page_range.start),
@@ -1082,6 +1082,8 @@ where
                 }
                 (xvc_info, region_headers, region_specs, region_flags)
             };
+            drop(hr);
+            drop(xvc_info_reader);
             Ok(Package {
                 xvd_header,
                 hashes: l1_hashs,
@@ -1213,17 +1215,23 @@ TODO
 - Option to call the writer here especially for the hashs themself
  */
 
-struct HashedReader<'t> {
+struct HashedReader<HashSource: hash2::HashSource> {
     buffer: [u8; 4096],
     buffered_len: usize,
     data_reader: ChannelReader,
-    hash_reader: hash2::StreamHashSource<hash2::StaticHashSource<'t>>,
+    hash_reader: HashSource,
     stream_pos: usize,
     decryption: Option<DecryptionsRuntime>,
     encypted: bool,
 }
 
-impl<'t> HashedReader<'t> {
+impl<T: HashSource + ?Sized> HashSource for Box<T> {
+    fn next(&mut self) -> Result<&[u8]> {
+        self.as_mut().next()
+    }
+}
+
+impl<'t> HashedReader<Box<dyn hash2::HashSource + 't>> {
     fn new<ReaderFactory>(
         reader: &ReaderFactory,
         l1_hashs: &'t [u8],
@@ -1308,7 +1316,8 @@ impl<'t> HashedReader<'t> {
                 remaining_b: None,
             }
         };
-        let hash_reader = {
+        let hash_reader: Box<dyn HashSource + 't> = if hash_level == &layout.hash_tree_layout.level0
+        {
             let mut hash_reader = hash2::StreamHashSource {
                 upper_hash_reader: hash2::StaticHashSource {
                     hashs: &l1_hashs[4096 * hash_pages_l1..],
@@ -1319,8 +1328,12 @@ impl<'t> HashedReader<'t> {
                 hash_offset: hash_pages_index,
             };
             hash_reader.fetch_next_hash_block()?;
-            hash_reader
-            // Box::new(hash_reader)
+            Box::new(hash_reader)
+        } else {
+            Box::new(hash2::StaticHashSource {
+                hashs: &l1_hashs[4096 * hash_pages_l1..],
+                offset: hash_pages_l1_index,
+            })
         };
         let reader = Self {
             buffer: [0u8; 4096],
@@ -1333,7 +1346,9 @@ impl<'t> HashedReader<'t> {
         };
         Ok(reader)
     }
+}
 
+impl<HashSource: hash2::HashSource> HashedReader<HashSource> {
     fn read_full(&mut self, b: &mut [u8]) -> Result<()> {
         // we need to read ahead here by 4096 bytes
         let max_len = b.len();
