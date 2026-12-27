@@ -846,11 +846,21 @@ where
         (|| -> Result<Package> {
             let mut xvd_header_buf = XvdHeader::buffer();
             header_reader.read_full(&mut xvd_header_buf)?;
+            // if we are going to download we need to write this to disk!!!
             let xvd_header = XvdHeader::try_from_array(&xvd_header_buf)?;
             let layout = xvd_header.layout();
+
+            if layout.xvc_info.len.0 == 0 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "missing xvc info",
+                ))?;
+            }
+
             let target_offset = layout.user_data.start.to_bytes().0 as usize;
             let target_end = target_offset + layout.user_data.len.0 as usize;
 
+            // TODO stream download third_level via single HashedReader and collapse
             let top_level = layout.hash_tree_layout.level3;
             let second_level = layout.hash_tree_layout.level2;
             let third_level = layout.hash_tree_layout.level1;
@@ -886,7 +896,7 @@ where
                 }
             });
 
-            let mut hr = HashedReader::new(
+            let hr = HashedReader::new(
                 &reader,
                 &l1_hashs,
                 &layout,
@@ -894,7 +904,7 @@ where
                 Some(Pages(target_end.div_ceil(4096) as u32)),
             )?;
 
-            let mut xvc_info_reader = HashedReader::new(
+            let xvc_info_reader = HashedReader::new(
                 &reader,
                 &l1_hashs,
                 &layout,
@@ -902,152 +912,9 @@ where
                 Some(layout.xvc_info.len.to_page_count()),
             )?;
 
-            let mut buf = XvdUserDataHeader::buffer();
-            hr.read_full(&mut buf)?;
-            let user_data_header = XvdUserDataHeader::from_array(&buf);
-            if user_data_header.t != 0 {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "error",
-                ))?;
-            }
-            let mut sfiles = Vec::new();
-            let mut package_files = HashMap::<String, String>::new();
-            let package_full_name = {
-                hr.read_full_discard(user_data_header.length as usize - XvdUserDataHeader::SIZE)?;
-                let mut buf = XvdUserDataPackageFilesHeader::buffer();
-                hr.read_full(&mut buf)?;
-                let user_data_package_files_header =
-                    XvdUserDataPackageFilesHeader::from_array(&buf);
-                let package_full_name = String::from_utf16(
-                    &user_data_package_files_header.package_full_name[0
-                        ..user_data_package_files_header
-                            .package_full_name
-                            .iter()
-                            .enumerate()
-                            .find_map(|(i, c)| if *c == 0 { Some(i) } else { None })
-                            .unwrap_or(0)],
-                )?;
-                let mut buf = XvdUserDataPackageFileEntry::buffer();
-                let mut files = Vec::new();
-                for _ in 0..user_data_package_files_header.file_count {
-                    hr.read_full(&mut buf)?;
-                    let user_data_package_file_entry =
-                        XvdUserDataPackageFileEntry::from_array(&buf);
-                    let o = user_data_package_file_entry.offset;
-                    let s: u32 = user_data_package_file_entry.size;
-                    let fullname = user_data_package_file_entry.file_path;
-                    let end = fullname
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(fullname.len());
-                    let pfull_name: String = String::from_utf16(&fullname[..end])?;
-                    files.push((pfull_name, o, s));
-                }
-                for (file, o, s) in files {
-                    let data_offset =
-                        layout.user_data.start.to_bytes().0 as usize + XvdUserDataHeader::SIZE;
-                    hr.assert_position(data_offset + o as usize);
-                    if file.ends_with("SegmentMetadata.bin") {
-                        let segment_header = {
-                            let mut buf = XvdSegmentMetadataHeader::buffer();
-                            hr.read_full(&mut buf)?;
-                            XvdSegmentMetadataHeader::try_from_array(&buf)?
-                        };
-
-                        let mut segments =
-                            Vec::with_capacity(segment_header.segment_count as usize);
-                        let mut buf = XvdSegmentMetadataSegment::buffer();
-                        for _ in 0..segment_header.segment_count {
-                            hr.read_full(&mut buf)?;
-                            let segment = XvdSegmentMetadataSegment::from_array(&buf);
-                            segments.push(segment);
-                        }
-
-                        let mut page_offset = 0;
-
-                        for segment in segments {
-                            let s = segment.path_length;
-                            let mut buf = vec![0u16, 0];
-                            buf.resize(s as usize, 0);
-                            hr.read_full(buf.as_mut_bytes())?;
-                            // null u16, actually pretty useless waste of space
-                            hr.read_full_discard(2)?;
-                            let file_name: String = String::from_utf16(buf.as_slice())?;
-                            let page_length = if segment.filesize == 0 {
-                                1
-                            } else {
-                                segment.filesize.div_ceil(PAGE_SIZE as u64)
-                            };
-                            sfiles.push((
-                                file_name,
-                                segment.filesize,
-                                page_offset,
-                                page_length,
-                                segment.flags.contains(
-                                    XvdSegmentMetadataSegmentFlags::KEEP_ENCRYPTED_ON_DISK,
-                                ),
-                            ));
-                            page_offset += page_length;
-                        }
-                    } else if file.ends_with(".config") || file.ends_with(".json") {
-                        let mut data = Vec::with_capacity(s as usize);
-                        data.resize(data.capacity(), 0);
-                        hr.read_full(&mut data)?;
-                        package_files.insert(file, String::from_utf8(data)?);
-                    } else {
-                        hr.read_full_discard(s as usize)?;
-                    }
-                    hr.assert_position(data_offset + (o + s) as usize);
-                }
-                package_full_name
-            };
-
-            if layout.xvc_info.len.0 == 0 {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "error",
-                ))?;
-            }
-            let (xvc_info, region_headers, region_specs, region_flags) = {
-                let xvc_info = {
-                    let mut buf = XvcInfo::buffer();
-                    xvc_info_reader.read_full(&mut buf)?;
-                    XvcInfo::from_array(&buf)
-                };
-                let region_count = xvc_info.region_count;
-                let mut region_headers: Vec<XvcRegionHeader> =
-                    Vec::with_capacity(region_count as usize);
-                let mut region_specs: Vec<XvcRegionSpecifier> =
-                    Vec::with_capacity(xvc_info.region_specifier_count as usize);
-                let mut region_flags: Vec<u32> = Vec::with_capacity(region_count as usize);
-                if xvc_info.version >= 1 {
-                    let mut buf = XvcRegionHeader::buffer();
-                    for _ in 0..region_count {
-                        xvc_info_reader.read_full(&mut buf)?;
-                        let region_header = XvcRegionHeader::try_from_array(&buf)?;
-                        region_headers.push(region_header);
-                    }
-                    xvc_info_reader
-                        .read_full_discard((xvc_info.update_segment_count * 12) as usize)?;
-                    let mut buf = XvcRegionSpecifier::buffer();
-                    for _ in 0..xvc_info.region_specifier_count {
-                        xvc_info_reader.read_full(&mut buf)?;
-                        let region_spec = XvcRegionSpecifier::from_array(&buf);
-                        region_specs.push(region_spec);
-                    }
-                    if layout.mutable_data.len.0 > 0 {
-                        let mut buf = [0u8; 1];
-                        for _ in 0..region_count {
-                            xvc_info_reader.read_full(&mut buf)?;
-                            region_flags.push(buf[0] as u32);
-                        }
-                    }
-                }
-                (xvc_info, region_headers, region_specs, region_flags)
-            };
-            drop(hr);
-            drop(xvc_info_reader);
+            let (sfiles, package_files, package_full_name) = parse_user_data(layout, hr)?;
+            let (xvc_info, region_headers, region_specs, region_flags) =
+                parse_xvc_info(layout, xvc_info_reader)?;
             Ok(Package {
                 xvd_header,
                 hashes: l1_hashs,
@@ -1067,6 +934,157 @@ where
     })
     .await?;
     r
+}
+
+fn parse_user_data<'t>(
+    layout: XvdLayout,
+    mut hr: HashedReader<Box<dyn HashSource + 't>>,
+) -> Result<(
+    Vec<(String, u64, u64, u64, bool)>,
+    HashMap<String, String>,
+    String,
+)> {
+    let mut buf = XvdUserDataHeader::buffer();
+    hr.read_full(&mut buf)?;
+    let user_data_header = XvdUserDataHeader::from_array(&buf);
+    if user_data_header.t != 0 {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "error",
+        ))?;
+    }
+    let mut sfiles = Vec::new();
+    let mut package_files = HashMap::<String, String>::new();
+    let package_full_name = {
+        hr.read_full_discard(user_data_header.length as usize - XvdUserDataHeader::SIZE)?;
+        let mut buf = XvdUserDataPackageFilesHeader::buffer();
+        hr.read_full(&mut buf)?;
+        let user_data_package_files_header = XvdUserDataPackageFilesHeader::from_array(&buf);
+        let package_full_name = String::from_utf16(
+            &user_data_package_files_header.package_full_name[0..user_data_package_files_header
+                .package_full_name
+                .iter()
+                .enumerate()
+                .find_map(|(i, c)| if *c == 0 { Some(i) } else { None })
+                .unwrap_or(0)],
+        )?;
+        let mut buf = XvdUserDataPackageFileEntry::buffer();
+        let mut files = Vec::new();
+        for _ in 0..user_data_package_files_header.file_count {
+            hr.read_full(&mut buf)?;
+            let user_data_package_file_entry = XvdUserDataPackageFileEntry::from_array(&buf);
+            let o = user_data_package_file_entry.offset;
+            let s: u32 = user_data_package_file_entry.size;
+            let fullname = user_data_package_file_entry.file_path;
+            let end = fullname
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(fullname.len());
+            let pfull_name: String = String::from_utf16(&fullname[..end])?;
+            files.push((pfull_name, o, s));
+        }
+        for (file, o, s) in files {
+            let data_offset =
+                layout.user_data.start.to_bytes().0 as usize + XvdUserDataHeader::SIZE;
+            hr.assert_position(data_offset + o as usize);
+            if file.ends_with("SegmentMetadata.bin") {
+                let segment_header = {
+                    let mut buf = XvdSegmentMetadataHeader::buffer();
+                    hr.read_full(&mut buf)?;
+                    XvdSegmentMetadataHeader::try_from_array(&buf)?
+                };
+
+                let mut segments = Vec::with_capacity(segment_header.segment_count as usize);
+                let mut buf = XvdSegmentMetadataSegment::buffer();
+                for _ in 0..segment_header.segment_count {
+                    hr.read_full(&mut buf)?;
+                    let segment = XvdSegmentMetadataSegment::from_array(&buf);
+                    segments.push(segment);
+                }
+
+                let mut page_offset = 0;
+
+                for segment in segments {
+                    let s = segment.path_length;
+                    let mut buf = vec![0u16, 0];
+                    buf.resize(s as usize, 0);
+                    hr.read_full(buf.as_mut_bytes())?;
+                    // null u16, actually pretty useless waste of space
+                    hr.read_full_discard(2)?;
+                    let file_name: String = String::from_utf16(buf.as_slice())?;
+                    let page_length = if segment.filesize == 0 {
+                        1
+                    } else {
+                        segment.filesize.div_ceil(PAGE_SIZE as u64)
+                    };
+                    sfiles.push((
+                        file_name,
+                        segment.filesize,
+                        page_offset,
+                        page_length,
+                        segment
+                            .flags
+                            .contains(XvdSegmentMetadataSegmentFlags::KEEP_ENCRYPTED_ON_DISK),
+                    ));
+                    page_offset += page_length;
+                }
+            } else if file.ends_with(".config") || file.ends_with(".json") {
+                let mut data = Vec::with_capacity(s as usize);
+                data.resize(data.capacity(), 0);
+                hr.read_full(&mut data)?;
+                package_files.insert(file, String::from_utf8(data)?);
+            } else {
+                hr.read_full_discard(s as usize)?;
+            }
+            hr.assert_position(data_offset + (o + s) as usize);
+        }
+        package_full_name
+    };
+    Ok((sfiles, package_files, package_full_name))
+}
+
+fn parse_xvc_info<'t>(
+    layout: XvdLayout,
+    mut xvc_info_reader: HashedReader<Box<dyn HashSource + 't>>,
+) -> Result<(
+    XvcInfo,
+    Vec<XvcRegionHeader>,
+    Vec<XvcRegionSpecifier>,
+    Vec<u32>,
+)> {
+    let xvc_info = {
+        let mut buf = XvcInfo::buffer();
+        xvc_info_reader.read_full(&mut buf)?;
+        XvcInfo::from_array(&buf)
+    };
+    let region_count = xvc_info.region_count;
+    let mut region_headers: Vec<XvcRegionHeader> = Vec::with_capacity(region_count as usize);
+    let mut region_specs: Vec<XvcRegionSpecifier> =
+        Vec::with_capacity(xvc_info.region_specifier_count as usize);
+    let mut region_flags: Vec<u32> = Vec::with_capacity(region_count as usize);
+    if xvc_info.version >= 1 {
+        let mut buf = XvcRegionHeader::buffer();
+        for _ in 0..region_count {
+            xvc_info_reader.read_full(&mut buf)?;
+            let region_header = XvcRegionHeader::try_from_array(&buf)?;
+            region_headers.push(region_header);
+        }
+        xvc_info_reader.read_full_discard((xvc_info.update_segment_count * 12) as usize)?;
+        let mut buf = XvcRegionSpecifier::buffer();
+        for _ in 0..xvc_info.region_specifier_count {
+            xvc_info_reader.read_full(&mut buf)?;
+            let region_spec = XvcRegionSpecifier::from_array(&buf);
+            region_specs.push(region_spec);
+        }
+        if layout.mutable_data.len.0 > 0 {
+            let mut buf = [0u8; 1];
+            for _ in 0..region_count {
+                xvc_info_reader.read_full(&mut buf)?;
+                region_flags.push(buf[0] as u32);
+            }
+        }
+    }
+    Ok((xvc_info, region_headers, region_specs, region_flags))
 }
 
 #[tokio::test]
