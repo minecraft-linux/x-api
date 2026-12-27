@@ -1405,6 +1405,180 @@ impl<'t> HashedReader<'t> {
     }
 }
 
+mod hash2 {
+    use crate::streaming2::{ChannelReader, Result};
+    use msixvc::models::xvd::{HASH_ENTRIES_IN_PAGE, HASH_ENTRY_LENGTH};
+    use sha2::Digest;
+
+    trait HashSource {
+        fn next(&mut self) -> Result<&[u8]>;
+    }
+
+    struct StaticHashSource<'t> {
+        hashs: &'t [u8],
+        offset: usize,
+    }
+
+    impl<'t> HashSource for StaticHashSource<'t> {
+        fn next(&mut self) -> Result<&[u8]> {
+            if self.offset >= HASH_ENTRIES_IN_PAGE {
+                self.offset = 0;
+                self.hashs = &self.hashs[4096..];
+            }
+            Ok({
+                let item = &self.hashs
+                    [self.offset * HASH_ENTRY_LENGTH..(self.offset + 1) * HASH_ENTRY_LENGTH];
+                self.offset += 1;
+                item
+            })
+        }
+    }
+
+    struct StreamHashSource<T: HashSource> {
+        upper_hash_reader: T,
+        hash_reader: ChannelReader,
+        hash_buffer: [u8; 4096],
+        hash_offset: usize,
+    }
+
+    impl<T: HashSource> StreamHashSource<T> {
+        fn fetch_next_hash_block(&mut self) -> Result<()> {
+            self.hash_reader.read_full(&mut self.hash_buffer)?;
+            let c = self.upper_hash_reader.next()?;
+            let mut sha = sha2::Sha256::new();
+            sha.update(&self.hash_buffer);
+            let h = sha.finalize();
+            if h[0..c.len()] != *c {
+                Err(std::io::Error::other(format!(
+                    "SHA Mismatch HT! at expect follow up warnings"
+                )))?;
+            }
+            Ok(())
+        }
+    }
+
+    impl<T: HashSource> HashSource for StreamHashSource<T> {
+        fn next(&mut self) -> Result<&[u8]> {
+            Ok(if self.hash_offset < HASH_ENTRIES_IN_PAGE {
+                let item = &self.hash_buffer[self.hash_offset * HASH_ENTRY_LENGTH
+                    ..(self.hash_offset + 1) * HASH_ENTRY_LENGTH];
+                self.hash_offset += 1;
+                item
+            } else {
+                self.fetch_next_hash_block()?;
+                let item = &self.hash_buffer[0..HASH_ENTRY_LENGTH];
+                self.hash_offset = 1;
+                item
+            })
+        }
+    }
+
+    fn test_hashsource() {
+        let buf = [0u8; 0];
+        let mut h = StaticHashSource {
+            hashs: &buf,
+            offset: 0,
+        };
+        let hs: &mut dyn HashSource = &mut h;
+        let entry = hs.next().unwrap();
+        entry.last().unwrap();
+        hs.next().unwrap();
+    }
+}
+
+trait HashSource {
+    fn next(&mut self) -> Result<()>;
+    fn get_entry(&self) -> &[u8];
+    fn get_unit(&self) -> u32;
+}
+
+struct StaticHashSource<'t> {
+    l1_hashs: &'t [u8],
+    l1_hash_offset: usize,
+}
+
+impl<'t> HashSource for StaticHashSource<'t> {
+    fn next(&mut self) -> Result<()> {
+        // check this hash
+        if self.l1_hash_offset >= HASH_ENTRIES_IN_PAGE {
+            self.l1_hash_offset = 0;
+            self.l1_hashs = &self.l1_hashs[4096..];
+        } else {
+            self.l1_hash_offset += 1;
+        }
+        Ok(())
+    }
+
+    fn get_entry(&self) -> &[u8] {
+        // TODO remove dataunit?
+        &self.l1_hashs
+            [self.l1_hash_offset * HASH_ENTRY_LENGTH..(self.l1_hash_offset + 1) * HASH_ENTRY_LENGTH]
+    }
+
+    fn get_unit(&self) -> u32 {
+        let c = XvdHashEntry::from_slice({
+            &self.l1_hashs[self.l1_hash_offset * HASH_ENTRY_LENGTH
+                ..(self.l1_hash_offset + 1) * HASH_ENTRY_LENGTH]
+        });
+        c.unit
+    }
+}
+
+struct StreamHashSource<T: HashSource> {
+    upper_hash_reader: T,
+    hash_reader: ChannelReader,
+    hash_buffer: [u8; 4096],
+    hash_offset: usize,
+}
+
+impl<T: HashSource + Sized> HashSource for StreamHashSource<T> {
+    fn next(&mut self) -> Result<()> {
+        self.hash_reader.read_full(&mut self.hash_buffer)?;
+        self.upper_hash_reader.next()?;
+        let mut sha = sha2::Sha256::new();
+        sha.update(&self.hash_buffer);
+        let h = sha.finalize();
+        let he = self.upper_hash_reader.get_entry();
+        if h[0..he.len()] != *he {
+            Err(std::io::Error::other(format!(
+                "SHA Mismatch HT! at expect follow up warnings"
+            )))?;
+        }
+        Ok(())
+    }
+
+    fn get_entry(&self) -> &[u8] {
+        todo!()
+    }
+
+    fn get_unit(&self) -> u32 {
+        XvdHashEntry::from_slice(if self.hash_offset < HASH_ENTRIES_IN_PAGE {
+            let item = &self.hash_buffer
+                [self.hash_offset * HASH_ENTRY_LENGTH..(self.hash_offset + 1) * HASH_ENTRY_LENGTH];
+            // self.hash_offset += 1;
+            item
+        } else {
+            // self.fetch_next_l0_hash()?;
+            let item = &self.hash_buffer[0..HASH_ENTRY_LENGTH];
+            // self.hash_offset = 1;
+            item
+        })
+        .unit
+    }
+}
+
+fn test_hashsource() {
+    let buf = [0u8; 0];
+    let mut h = StaticHashSource {
+        l1_hashs: &buf,
+        l1_hash_offset: 0,
+    };
+    let hs: &mut dyn HashSource = &mut h;
+    hs.next().unwrap();
+    let entry = hs.get_entry();
+    hs.next().unwrap();
+}
+
 struct StaticHashVerifyReader<'t> {
     hash_reader: ChannelReader,
     l1_hashs: &'t [u8],
