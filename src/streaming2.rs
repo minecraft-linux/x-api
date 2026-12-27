@@ -205,28 +205,16 @@ fn fetch_and_verify_top_level<ReaderFactory>(
 where
     ReaderFactory: RangeReaderFactory,
 {
-    let (out_io, in_prov_valid) = mpsc::channel::<Bytes>(10);
-    reader.new(
-        out_io,
-        (layout.hash_tree.start + top_level.page_range.start)
-            .to_bytes()
-            .0 as usize,
-        (layout.hash_tree.start + top_level.page_range.end)
-            .to_bytes()
-            .0 as usize
-            - 1,
-    );
-    let mut hash_reader = ChannelReader {
-        in_prov_valid,
-        remaining_b: None,
-    };
+    let mut hash_reader = HashedReader::new(
+        reader,
+        top_level_hash,
+        &layout,
+        layout.hash_tree.start + top_level.page_range.start,
+        Some(top_level.page_range.end - top_level.page_range.start),
+    )?;
+
     let mut l3_hashs = vec![0u8; 4096];
     hash_reader.read_full(&mut l3_hashs)?;
-    let mut sha = sha2::Sha256::new();
-    sha.update(&l3_hashs);
-    if sha.finalize()[0..32] != *top_level_hash {
-        Err(std::io::Error::other("Top Level Hash Table Mismatch"))?;
-    }
     Ok(l3_hashs)
 }
 
@@ -1264,21 +1252,23 @@ impl<'t> HashedReader<Box<dyn hash2::HashSource + 't>> {
             if layout.hash_tree_layout.level0.page_range.contains(&ho) {
                 (
                     layout.hash_tree.start + layout.hash_tree_layout.level0.page_range.start,
-                    &layout.hash_tree_layout.level1,
+                    &layout.hash_tree_layout.level0,
                 )
             } else if layout.hash_tree_layout.level1.page_range.contains(&ho) {
                 (
                     layout.hash_tree.start + layout.hash_tree_layout.level1.page_range.start,
-                    &layout.hash_tree_layout.level2,
+                    &layout.hash_tree_layout.level1,
                 )
             } else if layout.hash_tree_layout.level2.page_range.contains(&ho) {
                 (
                     layout.hash_tree.start + layout.hash_tree_layout.level2.page_range.start,
-                    &layout.hash_tree_layout.level3,
+                    &layout.hash_tree_layout.level2,
                 )
             } else if layout.hash_tree_layout.level3.page_range.contains(&ho) {
-                unimplemented!()
-                // (layout.hash_tree.start + layout.hash_tree_layout.level3.page_range.start, &layout.hash_tree_layout.level4)
+                (
+                    layout.hash_tree.start + layout.hash_tree_layout.level3.page_range.start,
+                    &layout.hash_tree_layout.level3,
+                )
             } else {
                 todo!()
             }
@@ -1328,6 +1318,8 @@ impl<'t> HashedReader<Box<dyn hash2::HashSource + 't>> {
             };
             hash_reader.fetch_next_hash_block()?;
             Box::new(hash_reader)
+        } else if hash_level.is_top() {
+            Box::new(hash2::StaticHeaderHashSource { hash: &l1_hashs })
         } else {
             Box::new(hash2::StaticHashSource {
                 hashs: &l1_hashs,
@@ -1369,7 +1361,7 @@ impl<HashSource: hash2::HashSource> HashedReader<HashSource> {
                 .read_full(&mut self.buffer[4096 - self.buffered_len..4096])?;
 
             for i in 0..hash_cnt {
-                let c = XvdHashEntry::from_slice(self.hash_reader.next()?);
+                let c = self.hash_reader.next()?;
                 // verify
                 let mut sha = sha2::Sha256::new();
                 if i + 1 < hash_cnt {
@@ -1378,6 +1370,7 @@ impl<HashSource: hash2::HashSource> HashedReader<HashSource> {
                     self.decryption.as_mut().map(|d| {
                         let mut page = [0u8; 4096];
                         page.copy_from_slice(&sl);
+                        let c = XvdHashEntry::from_slice(c);
                         d.decrypt(&mut page, c.unit);
                         sl.copy_from_slice(&page);
                     });
@@ -1394,15 +1387,21 @@ impl<HashSource: hash2::HashSource> HashedReader<HashSource> {
                         let mut page = [0u8; 4096];
                         page[..l.len()].copy_from_slice(&l);
                         page[l.len()..].copy_from_slice(&r);
+                        let c = XvdHashEntry::from_slice(c);
                         d.decrypt(&mut page, c.unit);
                         l.copy_from_slice(&page[..l.len()]);
                         r.copy_from_slice(&page[l.len()..]);
                     });
                 }
                 let h = sha.finalize();
-                if h[0..20] != c.block_hash
-                    || !self.encypted && u32::from_le_bytes(h[20..24].try_into()?) != c.unit
-                {
+                let mismatch = if c.len() == 24 {
+                    let c = XvdHashEntry::from_slice(c);
+                    h[0..20] != c.block_hash
+                        || !self.encypted && u32::from_le_bytes(h[20..24].try_into()?) != c.unit
+                } else {
+                    h[0..c.len()] != *c
+                };
+                if mismatch {
                     Err(std::io::Error::other(format!(
                         "SHA Mismatch at {}",
                         self.stream_pos
