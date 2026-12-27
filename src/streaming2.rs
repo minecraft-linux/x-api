@@ -230,7 +230,6 @@ where
     Ok(l3_hashs)
 }
 
-// TODO Fixme HashReader and reuse it here
 fn fetch_and_verify_hash_level<ReaderFactory>(
     reader: &ReaderFactory,
     layout: &XvdLayout,
