@@ -857,9 +857,6 @@ where
                 ))?;
             }
 
-            let target_offset = layout.user_data.start.to_bytes().0 as usize;
-            let target_end = target_offset + layout.user_data.len.0 as usize;
-
             // TODO stream download third_level via single HashedReader and collapse
             let top_level = layout.hash_tree_layout.level3;
             let second_level = layout.hash_tree_layout.level2;
@@ -900,8 +897,8 @@ where
                 &reader,
                 &l1_hashs,
                 &layout,
-                Pages(target_offset.div(4096) as u32),
-                Some(Pages(target_end.div_ceil(4096) as u32)),
+                layout.user_data.start,
+                Some(layout.user_data.len.to_page_count()),
             )?;
 
             let xvc_info_reader = HashedReader::new(
