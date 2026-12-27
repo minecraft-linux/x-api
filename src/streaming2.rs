@@ -195,29 +195,6 @@ impl RangeReaderFactory for HttpReaderFactory {
     }
 }
 
-// TODO Fixme refactor hashreader
-fn fetch_and_verify_top_level<ReaderFactory>(
-    reader: &ReaderFactory,
-    layout: &XvdLayout,
-    top_level_hash: &[u8; 32],
-    top_level: &HashTreeLevel,
-) -> Result<Vec<u8>>
-where
-    ReaderFactory: RangeReaderFactory,
-{
-    let mut hash_reader = HashedReader::new(
-        reader,
-        top_level_hash,
-        &layout,
-        layout.hash_tree.start + top_level.page_range.start,
-        Some(top_level.page_range.end - top_level.page_range.start),
-    )?;
-
-    let mut l3_hashs = vec![0u8; 4096];
-    hash_reader.read_full(&mut l3_hashs)?;
-    Ok(l3_hashs)
-}
-
 fn fetch_and_verify_hash_level<ReaderFactory>(
     reader: &ReaderFactory,
     layout: &XvdLayout,
@@ -880,7 +857,7 @@ where
 
             let l1_hashs = Arc::new({
                 if top_level.is_top() {
-                    let l3_hashs = fetch_and_verify_top_level(
+                    let l3_hashs = fetch_and_verify_hash_level(
                         &reader,
                         &layout,
                         &xvd_header.top_hash_block_hash,
@@ -890,7 +867,7 @@ where
                         fetch_and_verify_hash_level(&reader, &layout, &l3_hashs, &second_level)?;
                     fetch_and_verify_hash_level(&reader, &layout, &l2_hashs, &third_level)?
                 } else if second_level.is_top() {
-                    let l2_hashs = fetch_and_verify_top_level(
+                    let l2_hashs = fetch_and_verify_hash_level(
                         &reader,
                         &layout,
                         &xvd_header.top_hash_block_hash,
@@ -898,7 +875,7 @@ where
                     )?;
                     fetch_and_verify_hash_level(&reader, &layout, &l2_hashs, &third_level)?
                 } else if third_level.is_top() {
-                    fetch_and_verify_top_level(
+                    fetch_and_verify_hash_level(
                         &reader,
                         &layout,
                         &xvd_header.top_hash_block_hash,
