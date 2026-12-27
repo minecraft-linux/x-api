@@ -1154,14 +1154,6 @@ impl DecryptionsRuntime {
     }
 }
 
-// fn write<T: Write>(x: &[u8]) {
-
-// }
-
-// fn write<T: ~Write>(x: &[u8]) {
-
-// }
-
 /*
 TODO
 - RepairReaderFactory e.g. reader for remote file
