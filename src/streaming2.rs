@@ -238,7 +238,13 @@ fn fetch_and_verify_hash_level<ReaderFactory>(
 where
     ReaderFactory: RangeReaderFactory,
 {
-    let mut hash_reader = HashedReader::new(reader, &[0u8; 0], &layout,  layout.hash_tree.start + lower_level.page_range.start, Some(lower_level.page_range.end - lower_level.page_range.start))?;
+    let mut hash_reader = HashedReader::new(
+        reader,
+        &[0u8; 0],
+        &layout,
+        layout.hash_tree.start + lower_level.page_range.start,
+        Some(lower_level.page_range.end - lower_level.page_range.start),
+    )?;
     let mut lower_hashs = Vec::with_capacity(lower_level.num_pages().to_bytes().0 as usize);
     lower_hashs.resize(lower_hashs.capacity(), 0u8);
     hash_reader.read_full(&mut lower_hashs)?;
@@ -1209,11 +1215,7 @@ struct HashedReader<'t> {
     buffer: [u8; 4096],
     buffered_len: usize,
     data_reader: ChannelReader,
-    hash_reader: ChannelReader,
-    hash_buffer: [u8; 4096],
-    hash_offset: usize,
-    l1_hashs: &'t [u8],
-    l1_hash_offset: usize,
+    hash_reader: StaticHashVerifyReader<'t>,
     stream_pos: usize,
     decryption: Option<DecryptionsRuntime>,
     encypted: bool,
@@ -1242,16 +1244,29 @@ impl<'t> HashedReader<'t> {
                 remaining_b: None,
             }
         };
-        let (hash_region_start, hash_level) = if data_start >= layout.user_data.start /*layout.hash_tree_layout.level0.page_range.contains(&data_start)*/ {
+        let (hash_region_start, hash_level) = if data_start >= layout.user_data.start
+        /*layout.hash_tree_layout.level0.page_range.contains(&data_start)*/
+        {
             (layout.user_data.start, &layout.hash_tree_layout.level0)
-        } else if data_start >= layout.hash_tree.start && data_start <= layout.hash_tree.start + layout.hash_tree.len.to_page_count() {
+        } else if data_start >= layout.hash_tree.start
+            && data_start <= layout.hash_tree.start + layout.hash_tree.len.to_page_count()
+        {
             let ho = data_start - layout.hash_tree.start;
             if layout.hash_tree_layout.level0.page_range.contains(&ho) {
-                (layout.hash_tree.start + layout.hash_tree_layout.level0.page_range.start, &layout.hash_tree_layout.level1)
+                (
+                    layout.hash_tree.start + layout.hash_tree_layout.level0.page_range.start,
+                    &layout.hash_tree_layout.level1,
+                )
             } else if layout.hash_tree_layout.level1.page_range.contains(&ho) {
-                (layout.hash_tree.start + layout.hash_tree_layout.level1.page_range.start, &layout.hash_tree_layout.level2)
+                (
+                    layout.hash_tree.start + layout.hash_tree_layout.level1.page_range.start,
+                    &layout.hash_tree_layout.level2,
+                )
             } else if layout.hash_tree_layout.level2.page_range.contains(&ho) {
-                (layout.hash_tree.start + layout.hash_tree_layout.level2.page_range.start, &layout.hash_tree_layout.level3)
+                (
+                    layout.hash_tree.start + layout.hash_tree_layout.level2.page_range.start,
+                    &layout.hash_tree_layout.level3,
+                )
             } else if layout.hash_tree_layout.level3.page_range.contains(&ho) {
                 unimplemented!()
                 // (layout.hash_tree.start + layout.hash_tree_layout.level3.page_range.start, &layout.hash_tree_layout.level4)
@@ -1273,11 +1288,10 @@ impl<'t> HashedReader<'t> {
         let hash_pages_l1 = hash_pages.div(HASH_ENTRIES_IN_PAGE);
         // hash index of l1 hash level
         let hash_pages_l1_index = hash_pages % HASH_ENTRIES_IN_PAGE;
-        let hash_bytes_start = (layout.hash_tree.start
-            + hash_level.page_range.start
-            + Pages(hash_pages as u32))
-        .to_bytes()
-        .0 as usize;
+        let hash_bytes_start =
+            (layout.hash_tree.start + hash_level.page_range.start + Pages(hash_pages as u32))
+                .to_bytes()
+                .0 as usize;
         let hash_reader = {
             let (hash_io, in_hash) = mpsc::channel::<Bytes>(10);
             reader.new(
@@ -1294,18 +1308,20 @@ impl<'t> HashedReader<'t> {
         };
         let mut reader = Self {
             buffer: [0u8; 4096],
-            hash_buffer: [0u8; 4096],
-            hash_offset: hash_pages_index,
             buffered_len: 0,
             data_reader,
-            hash_reader: hash_reader,
-            l1_hashs: &l1_hashs[4096 * hash_pages_l1..],
-            l1_hash_offset: hash_pages_l1_index,
+            hash_reader: StaticHashVerifyReader {
+                hash_offset: hash_pages_index,
+                hash_reader: hash_reader,
+                hash_buffer: [0u8; 4096],
+                l1_hashs: &l1_hashs[4096 * hash_pages_l1..],
+                l1_hash_offset: hash_pages_l1_index,
+            },
             stream_pos: data_start.to_bytes().0 as usize,
             decryption: None,
             encypted: true,
         };
-        reader.fetch_next_l0_hash()?;
+        reader.hash_reader.fetch_next_l0_hash()?;
 
         Ok(reader)
     }
@@ -1331,17 +1347,7 @@ impl<'t> HashedReader<'t> {
                 .read_full(&mut self.buffer[4096 - self.buffered_len..4096])?;
 
             for i in 0..hash_cnt {
-                let c = XvdHashEntry::from_slice(if self.hash_offset < HASH_ENTRIES_IN_PAGE {
-                    let item = &self.hash_buffer[self.hash_offset * HASH_ENTRY_LENGTH
-                        ..(self.hash_offset + 1) * HASH_ENTRY_LENGTH];
-                    self.hash_offset += 1;
-                    item
-                } else {
-                    self.fetch_next_l0_hash()?;
-                    let item = &self.hash_buffer[0..HASH_ENTRY_LENGTH];
-                    self.hash_offset = 1;
-                    item
-                });
+                let c = self.hash_reader.next_entry()?;
                 // verify
                 let mut sha = sha2::Sha256::new();
                 if i + 1 < hash_cnt {
@@ -1394,6 +1400,20 @@ impl<'t> HashedReader<'t> {
         }
         self.read_full(&mut discard_buf[0..l % bz])
     }
+    fn assert_position(&self, pos: usize) {
+        assert!(self.stream_pos == pos, "{} vs {}", self.stream_pos, pos);
+    }
+}
+
+struct StaticHashVerifyReader<'t> {
+    hash_reader: ChannelReader,
+    l1_hashs: &'t [u8],
+    l1_hash_offset: usize,
+    hash_buffer: [u8; 4096],
+    hash_offset: usize,
+}
+
+impl<'t> StaticHashVerifyReader<'t> {
     fn fetch_next_l0_hash(&mut self) -> Result<()> {
         self.hash_reader.read_full(&mut self.hash_buffer)?;
         if self.l1_hashs.len() == 0 {
@@ -1415,14 +1435,26 @@ impl<'t> HashedReader<'t> {
         let h = sha.finalize();
         if h[0..20] != c.block_hash || u32::from_le_bytes(h[20..24].try_into()?) != c.unit {
             Err(std::io::Error::other(format!(
-                "SHA Mismatch HT! at expect follow up warnings {}",
-                self.stream_pos
+                "SHA Mismatch HT! at expect follow up warnings"
             )))?;
         }
         Ok(())
     }
-    fn assert_position(&self, pos: usize) {
-        assert!(self.stream_pos == pos, "{} vs {}", self.stream_pos, pos);
+
+    fn next_entry(&mut self) -> Result<XvdHashEntry> {
+        Ok(XvdHashEntry::from_slice(
+            if self.hash_offset < HASH_ENTRIES_IN_PAGE {
+                let item = &self.hash_buffer[self.hash_offset * HASH_ENTRY_LENGTH
+                    ..(self.hash_offset + 1) * HASH_ENTRY_LENGTH];
+                self.hash_offset += 1;
+                item
+            } else {
+                self.fetch_next_l0_hash()?;
+                let item = &self.hash_buffer[0..HASH_ENTRY_LENGTH];
+                self.hash_offset = 1;
+                item
+            },
+        ))
     }
 }
 
