@@ -36,8 +36,6 @@ use msixvc::models::xvd::{
     XvdUserDataPackageFileEntry, XvdUserDataPackageFilesHeader,
 };
 
-use crate::streaming2::hash2::HashSource;
-
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 async fn start_stream(
@@ -1159,11 +1157,11 @@ TODO
 - Option to call the writer here especially for the hashs themself
  */
 
-struct HashedReader<HashSource: hash2::HashSource> {
+struct HashedReader<HS: HashSource> {
     buffer: [u8; 4096],
     buffered_len: usize,
     data_reader: ChannelReader,
-    hash_reader: HashSource,
+    hash_reader: HS,
     stream_pos: usize,
     decryption: Option<DecryptionsRuntime>,
     encypted: bool,
@@ -1175,7 +1173,7 @@ impl<T: HashSource + ?Sized> HashSource for Box<T> {
     }
 }
 
-impl<'t> HashedReader<Box<dyn hash2::HashSource + 't>> {
+impl<'t> HashedReader<Box<dyn HashSource + 't>> {
     fn new<ReaderFactory>(
         reader: &ReaderFactory,
         l1_hashs: &'t [u8],
@@ -1231,8 +1229,8 @@ impl<'t> HashedReader<Box<dyn hash2::HashSource + 't>> {
                     remaining_b: None,
                 }
             };
-            let mut hash_reader = hash2::StreamHashSource {
-                upper_hash_reader: hash2::StaticHashSource {
+            let mut hash_reader = StreamHashSource {
+                upper_hash_reader: StaticHashSource {
                     hashs: &l1_hashs[4096 * hash_pages_l1..],
                     offset: hash_pages_l1_index,
                 },
@@ -1258,10 +1256,10 @@ impl<'t> HashedReader<Box<dyn hash2::HashSource + 't>> {
                 .expect("No way unsupported")
                 .0;
             let active_levels = &levels[levels.len() - 1 - top_idx..];
-            let mut hashsource: Box<dyn hash2::HashSource + 't> =
-                Box::new(hash2::StaticHeaderHashSource { hash: l1_hashs });
+            let mut hashsource: Box<dyn HashSource + 't> =
+                Box::new(StaticHeaderHashSource { hash: l1_hashs });
             for level in active_levels {
-                let mut stsrc = hash2::StreamHashSource {
+                let mut stsrc = StreamHashSource {
                     hash_buffer: [0u8; 4096],
                     hash_offset: 0,
                     upper_hash_reader: hashsource,
@@ -1299,7 +1297,7 @@ impl<'t> HashedReader<Box<dyn hash2::HashSource + 't>> {
     }
 }
 
-impl<HashSource: hash2::HashSource> HashedReader<HashSource> {
+impl<HS: HashSource> HashedReader<HS> {
     fn read_full(&mut self, b: &mut [u8]) -> Result<()> {
         // we need to read ahead here by 4096 bytes
         let max_len = b.len();
@@ -1386,82 +1384,76 @@ impl<HashSource: hash2::HashSource> HashedReader<HashSource> {
     }
 }
 
-mod hash2 {
-    use crate::streaming2::{ChannelReader, Result};
-    use msixvc::models::xvd::{HASH_ENTRIES_IN_PAGE, HASH_ENTRY_LENGTH};
-    use sha2::Digest;
+pub trait HashSource {
+    fn next(&mut self) -> Result<&[u8]>;
+}
 
-    pub trait HashSource {
-        fn next(&mut self) -> Result<&[u8]>;
+struct StaticHeaderHashSource<'t> {
+    hash: &'t [u8],
+}
+
+impl<'t> HashSource for StaticHeaderHashSource<'t> {
+    fn next(&mut self) -> Result<&[u8]> {
+        Ok(self.hash)
     }
+}
 
-    pub struct StaticHeaderHashSource<'t> {
-        pub hash: &'t [u8],
-    }
+struct StaticHashSource<'t> {
+    hashs: &'t [u8],
+    offset: usize,
+}
 
-    impl<'t> HashSource for StaticHeaderHashSource<'t> {
-        fn next(&mut self) -> Result<&[u8]> {
-            Ok(self.hash)
+impl<'t> HashSource for StaticHashSource<'t> {
+    fn next(&mut self) -> Result<&[u8]> {
+        if self.offset >= HASH_ENTRIES_IN_PAGE {
+            self.offset = 0;
+            self.hashs = &self.hashs[4096..];
         }
+        Ok({
+            let item =
+                &self.hashs[self.offset * HASH_ENTRY_LENGTH..(self.offset + 1) * HASH_ENTRY_LENGTH];
+            self.offset += 1;
+            item
+        })
     }
+}
 
-    pub struct StaticHashSource<'t> {
-        pub hashs: &'t [u8],
-        pub offset: usize,
-    }
+struct StreamHashSource<T: HashSource> {
+    upper_hash_reader: T,
+    hash_reader: ChannelReader,
+    hash_buffer: [u8; 4096],
+    hash_offset: usize,
+}
 
-    impl<'t> HashSource for StaticHashSource<'t> {
-        fn next(&mut self) -> Result<&[u8]> {
-            if self.offset >= HASH_ENTRIES_IN_PAGE {
-                self.offset = 0;
-                self.hashs = &self.hashs[4096..];
-            }
-            Ok({
-                let item = &self.hashs
-                    [self.offset * HASH_ENTRY_LENGTH..(self.offset + 1) * HASH_ENTRY_LENGTH];
-                self.offset += 1;
-                item
-            })
+impl<T: HashSource> StreamHashSource<T> {
+    fn fetch_next_hash_block(&mut self) -> Result<()> {
+        self.hash_reader.read_full(&mut self.hash_buffer)?;
+        let c = self.upper_hash_reader.next()?;
+        let mut sha = sha2::Sha256::new();
+        sha.update(&self.hash_buffer);
+        let h = sha.finalize();
+        if h[0..c.len()] != *c {
+            Err(std::io::Error::other(format!(
+                "SHA Mismatch HT! at expect follow up warnings"
+            )))?;
         }
+        Ok(())
     }
+}
 
-    pub struct StreamHashSource<T: HashSource> {
-        pub upper_hash_reader: T,
-        pub hash_reader: ChannelReader,
-        pub hash_buffer: [u8; 4096],
-        pub hash_offset: usize,
-    }
-
-    impl<T: HashSource> StreamHashSource<T> {
-        pub fn fetch_next_hash_block(&mut self) -> Result<()> {
-            self.hash_reader.read_full(&mut self.hash_buffer)?;
-            let c = self.upper_hash_reader.next()?;
-            let mut sha = sha2::Sha256::new();
-            sha.update(&self.hash_buffer);
-            let h = sha.finalize();
-            if h[0..c.len()] != *c {
-                Err(std::io::Error::other(format!(
-                    "SHA Mismatch HT! at expect follow up warnings"
-                )))?;
-            }
-            Ok(())
-        }
-    }
-
-    impl<T: HashSource> HashSource for StreamHashSource<T> {
-        fn next(&mut self) -> Result<&[u8]> {
-            Ok(if self.hash_offset < HASH_ENTRIES_IN_PAGE {
-                let item = &self.hash_buffer[self.hash_offset * HASH_ENTRY_LENGTH
-                    ..(self.hash_offset + 1) * HASH_ENTRY_LENGTH];
-                self.hash_offset += 1;
-                item
-            } else {
-                self.fetch_next_hash_block()?;
-                let item = &self.hash_buffer[0..HASH_ENTRY_LENGTH];
-                self.hash_offset = 1;
-                item
-            })
-        }
+impl<T: HashSource> HashSource for StreamHashSource<T> {
+    fn next(&mut self) -> Result<&[u8]> {
+        Ok(if self.hash_offset < HASH_ENTRIES_IN_PAGE {
+            let item = &self.hash_buffer
+                [self.hash_offset * HASH_ENTRY_LENGTH..(self.hash_offset + 1) * HASH_ENTRY_LENGTH];
+            self.hash_offset += 1;
+            item
+        } else {
+            self.fetch_next_hash_block()?;
+            let item = &self.hash_buffer[0..HASH_ENTRY_LENGTH];
+            self.hash_offset = 1;
+            item
+        })
     }
 }
 
