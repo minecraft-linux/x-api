@@ -205,6 +205,7 @@ where
     let mut hash_reader = HashedReader::new(
         reader,
         upper_hashs,
+        None,
         &layout,
         layout.hash_tree.start + lower_level.page_range.start,
         Some(lower_level.page_range.end - lower_level.page_range.start),
@@ -619,7 +620,14 @@ impl Package {
         };
 
         let _ = tokio::task::spawn_blocking(move || -> Result<()> {
-            let mut hr = HashedReader::new(&reader, &hashes, &layout, offset, Some(length))?;
+            let mut hr = HashedReader::new(
+                &reader,
+                &hashes,
+                Some(&layout.hash_tree_layout.level1),
+                &layout,
+                offset,
+                Some(length),
+            )?;
             let byte_len = 1 * 4 * 1024;
             let mut buf = bytes::BytesMut::with_capacity(byte_len);
             buf.resize(byte_len, 0);
@@ -867,6 +875,7 @@ where
             let hr = HashedReader::new(
                 &reader,
                 &l1_hashs,
+                Some(&layout.hash_tree_layout.level1),
                 &layout,
                 layout.user_data.start,
                 Some(layout.user_data.len.to_page_count()),
@@ -875,6 +884,7 @@ where
             let xvc_info_reader = HashedReader::new(
                 &reader,
                 &l1_hashs,
+                Some(&layout.hash_tree_layout.level1),
                 &layout,
                 layout.xvc_info.start,
                 Some(layout.xvc_info.len.to_page_count()),
@@ -1176,7 +1186,8 @@ impl<T: HashSource + ?Sized> HashSource for Box<T> {
 impl<'t> HashedReader<Box<dyn HashSource + 't>> {
     fn new<ReaderFactory>(
         reader: &ReaderFactory,
-        l1_hashs: &'t [u8],
+        hashs: &'t [u8],
+        hash_layer: Option<&HashTreeLevel>,
         layout: &XvdLayout,
         data_start: Pages,
         data_length: Option<Pages>,
@@ -1197,6 +1208,7 @@ impl<'t> HashedReader<Box<dyn HashSource + 't>> {
             }
         };
         let hash_reader: Box<dyn HashSource + 't> = if data_start >= layout.user_data.start {
+            assert!(&layout.hash_tree_layout.level1 == hash_layer.unwrap());
             let hash_region_start = layout.user_data.start;
             let hash_level = &layout.hash_tree_layout.level0;
             // page offset relative to hashed region of l0
@@ -1231,7 +1243,7 @@ impl<'t> HashedReader<Box<dyn HashSource + 't>> {
             };
             let mut hash_reader = StreamHashSource {
                 upper_hash_reader: StaticHashSource {
-                    hashs: &l1_hashs[4096 * hash_pages_l1..],
+                    hashs: &hashs[4096 * hash_pages_l1..],
                     offset: hash_pages_l1_index,
                 },
                 hash_reader,
@@ -1241,24 +1253,37 @@ impl<'t> HashedReader<Box<dyn HashSource + 't>> {
             hash_reader.fetch_next_hash_block()?;
             Box::new(hash_reader)
         } else {
-            // if data_start >= layout.hash_tree.start
-            //             && data_start <= layout.hash_tree.start + layout.hash_tree.len.to_page_count()
-            //         {
+            assert!(
+                data_start >= layout.hash_tree.start
+                    && data_start <= layout.hash_tree.start + layout.hash_tree.len.to_page_count()
+            );
             let levels = [
                 &layout.hash_tree_layout.level3,
                 &layout.hash_tree_layout.level2,
+                &layout.hash_tree_layout.level1,
+                &layout.hash_tree_layout.level0,
             ];
             let top_idx = levels
                 .iter()
                 .rev()
                 .enumerate()
-                .find(|(_, l)| l.is_top())
+                .find(|(_, l)| hash_layer.map_or_else(|| l.is_top(), |hl| hl == **l))
                 .expect("No way unsupported")
                 .0;
-            let active_levels = &levels[levels.len() - 1 - top_idx..];
-            let mut hashsource: Box<dyn HashSource + 't> =
-                Box::new(StaticHeaderHashSource { hash: l1_hashs });
+            let active_levels =
+                &levels[levels.len() - hash_layer.map_or_else(|| 1, |_| 0) - top_idx..];
+            let mut hashsource: Box<dyn HashSource + 't> = if hash_layer.is_none() {
+                Box::new(StaticHeaderHashSource { hash: hashs })
+            } else {
+                Box::new(StaticHashSource {
+                    hashs: hashs,
+                    offset: 0,
+                })
+            };
             for level in active_levels {
+                if level.page_range.contains(&data_start) {
+                    break;
+                }
                 let mut stsrc = StreamHashSource {
                     hash_buffer: [0u8; 4096],
                     hash_offset: 0,
