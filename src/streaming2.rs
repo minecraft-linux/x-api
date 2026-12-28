@@ -858,39 +858,22 @@ where
             }
 
             // TODO stream download third_level via single HashedReader and collapse
-            let top_level = layout.hash_tree_layout.level3;
-            let second_level = layout.hash_tree_layout.level2;
-            let third_level = layout.hash_tree_layout.level1;
-
+            let levels = [&layout.hash_tree_layout.level3, &layout.hash_tree_layout.level2, &layout.hash_tree_layout.level1];
+            let top_idx = levels.iter().rev().enumerate().find(|(_, l)|l.is_top()).expect("No way unsupported").0;
+            let active_levels = &levels[levels.len() - 1 - top_idx..];
             let l1_hashs = Arc::new({
-                if top_level.is_top() {
-                    let l3_hashs = fetch_and_verify_hash_level(
+                let mut hash_storage = Vec::new();
+                let mut hash: &[u8] = &xvd_header.top_hash_block_hash;
+                for level in active_levels {
+                    hash_storage = fetch_and_verify_hash_level(
                         &reader,
                         &layout,
-                        &xvd_header.top_hash_block_hash,
-                        &top_level,
+                        hash,
+                        level,
                     )?;
-                    let l2_hashs =
-                        fetch_and_verify_hash_level(&reader, &layout, &l3_hashs, &second_level)?;
-                    fetch_and_verify_hash_level(&reader, &layout, &l2_hashs, &third_level)?
-                } else if second_level.is_top() {
-                    let l2_hashs = fetch_and_verify_hash_level(
-                        &reader,
-                        &layout,
-                        &xvd_header.top_hash_block_hash,
-                        &second_level,
-                    )?;
-                    fetch_and_verify_hash_level(&reader, &layout, &l2_hashs, &third_level)?
-                } else if third_level.is_top() {
-                    fetch_and_verify_hash_level(
-                        &reader,
-                        &layout,
-                        &xvd_header.top_hash_block_hash,
-                        &third_level,
-                    )?
-                } else {
-                    panic!("No way unsupported");
+                    hash = &hash_storage;
                 }
+                hash_storage
             });
 
             let hr = HashedReader::new(
