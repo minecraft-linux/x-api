@@ -925,16 +925,15 @@ fn parse_user_data<'t>(
     let mut buf = XvdUserDataHeader::buffer();
     hr.read_full(&mut buf)?;
     let user_data_header = XvdUserDataHeader::from_array(&buf);
-    if user_data_header.t != 0 {
+    if user_data_header.t != 0 || user_data_header.length as usize != XvdUserDataHeader::SIZE {
         Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "error",
+            "invalid user data header",
         ))?;
     }
     let mut sfiles = Vec::new();
     let mut package_files = HashMap::<String, String>::new();
     let package_full_name = {
-        hr.read_full_discard(user_data_header.length as usize - XvdUserDataHeader::SIZE)?;
         let mut buf = XvdUserDataPackageFilesHeader::buffer();
         hr.read_full(&mut buf)?;
         let user_data_package_files_header = XvdUserDataPackageFilesHeader::from_array(&buf);
@@ -1335,35 +1334,33 @@ impl<HS: HashSource> HashedReader<HS> {
                 let c = self.hash_reader.next()?;
                 // verify
                 let mut sha = sha2::Sha256::new();
-                if i + 1 < hash_cnt {
-                    let sl = &mut b[buffered_end + i * 4096..buffered_end + (i + 1) * 4096];
-                    sha.update(&sl);
-                    self.decryption.as_mut().map(|d| {
-                        let mut page = [0u8; 4096];
-                        page.copy_from_slice(&sl);
-                        let c = XvdHashEntry::from_slice(c);
-                        d.decrypt(&mut page, c.unit);
-                        sl.copy_from_slice(&page);
-                    });
+                assert!(
+                    ((max_len - (buffered_end + (hash_cnt - 1) * 4096) + self.buffered_len)
+                        == 4096),
+                    "BUG! we need a 4096 block"
+                );
+                let (l, r) = if i + 1 < hash_cnt {
+                    (
+                        &mut b[buffered_end + i * 4096..buffered_end + (i + 1) * 4096],
+                        &mut self.buffer[0..0],
+                    )
                 } else {
-                    assert!(
-                        ((max_len - (buffered_end + i * 4096) + self.buffered_len) == 4096),
-                        "BUG! we need a 4096 block"
-                    );
-                    let l = &mut b[buffered_end + i * 4096..max_len];
-                    let r = &mut self.buffer[4096 - self.buffered_len..4096];
-                    sha.update(&l);
-                    sha.update(&r);
-                    self.decryption.as_mut().map(|d| {
-                        let mut page = [0u8; 4096];
-                        page[..l.len()].copy_from_slice(&l);
-                        page[l.len()..].copy_from_slice(&r);
-                        let c = XvdHashEntry::from_slice(c);
-                        d.decrypt(&mut page, c.unit);
-                        l.copy_from_slice(&page[..l.len()]);
-                        r.copy_from_slice(&page[l.len()..]);
-                    });
-                }
+                    (
+                        &mut b[buffered_end + i * 4096..max_len],
+                        &mut self.buffer[4096 - self.buffered_len..4096],
+                    )
+                };
+                sha.update(&l);
+                sha.update(&r);
+                self.decryption.as_mut().map(|d| {
+                    let mut page = [0u8; 4096];
+                    page[..l.len()].copy_from_slice(&l);
+                    page[l.len()..].copy_from_slice(&r);
+                    let c = XvdHashEntry::from_slice(c);
+                    d.decrypt(&mut page, c.unit);
+                    l.copy_from_slice(&page[..l.len()]);
+                    r.copy_from_slice(&page[l.len()..]);
+                });
                 let h = sha.finalize();
                 let hl = if self.encypted { c.len() - 4 } else { c.len() };
                 if h[0..hl] != c[0..hl] {
