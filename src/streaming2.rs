@@ -1365,14 +1365,8 @@ impl<HS: HashSource> HashedReader<HS> {
                     });
                 }
                 let h = sha.finalize();
-                let mismatch = if c.len() == 24 {
-                    let c = XvdHashEntry::from_slice(c);
-                    h[0..20] != c.block_hash
-                        || !self.encypted && u32::from_le_bytes(h[20..24].try_into()?) != c.unit
-                } else {
-                    h[0..c.len()] != *c
-                };
-                if mismatch {
+                let hl = if self.encypted { c.len() - 4 } else { c.len() };
+                if h[0..hl] != c[0..hl] {
                     Err(std::io::Error::other(format!(
                         "SHA Mismatch at {}",
                         self.stream_pos
