@@ -414,7 +414,6 @@ impl Package {
 
         if needs_fetch {
             let result = ft.take().unwrap().await?.unwrap();
-            // *Arc::get_mut(&mut self.sfiles).unwrap() = result;
             let mut ntfs_files = self
                 .progress
                 .ntfs_files
@@ -429,19 +428,6 @@ impl Package {
             _ = ft.await?;
         }
         Ok(())
-        // let mut handles = Vec::new();
-        // for (region, l) in &self.build_file_map() {
-        //     if l.is_empty() {
-        //         continue;
-        //     }
-        //     handles.push(self.download_ext(reader.clone(), Some(destination.clone()), full_key, vec![ChunkSelector::Chunk(region.region_id)], None));
-        // }
-        // // tokio::join!(handles);
-        // for f in handles {
-        //     f.await?;
-        // }
-
-        // Ok(())
     }
 
     fn build_file_map(
