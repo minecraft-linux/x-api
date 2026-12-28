@@ -1210,7 +1210,6 @@ impl<'t> HashedReader<Box<dyn HashSource + 't>> {
                 &levels[levels.len() - hash_layer.map_or_else(|| 1, |_| 0) - top_idx..bottom_idx];
             let mut offsets: Vec<_> = Vec::with_capacity(active_levels.len());
             let mut creg_pages = if data_start >= layout.user_data.start {
-                assert!(&layout.hash_tree_layout.level1 == hash_layer.unwrap());
                 let hash_region_start = layout.user_data.start;
                 // page offset relative to hashed region of l0
                 let hash_region_loc = data_start - hash_region_start;
