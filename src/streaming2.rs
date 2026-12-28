@@ -857,28 +857,13 @@ where
                 ))?;
             }
 
-            // TODO stream download third_level via single HashedReader and collapse
-            let levels = [
-                &layout.hash_tree_layout.level3,
-                &layout.hash_tree_layout.level2,
-                &layout.hash_tree_layout.level1,
-            ];
-            let top_idx = levels
-                .iter()
-                .rev()
-                .enumerate()
-                .find(|(_, l)| l.is_top())
-                .expect("No way unsupported")
-                .0;
-            let active_levels = &levels[levels.len() - 1 - top_idx..];
             let l1_hashs = Arc::new({
-                let mut hash_storage = Vec::new();
-                let mut hash: &[u8] = &xvd_header.top_hash_block_hash;
-                for level in active_levels {
-                    hash_storage = fetch_and_verify_hash_level(&reader, &layout, hash, level)?;
-                    hash = &hash_storage;
-                }
-                hash_storage
+                fetch_and_verify_hash_level(
+                    &reader,
+                    &layout,
+                    &xvd_header.top_hash_block_hash,
+                    &layout.hash_tree_layout.level1,
+                )?
             });
 
             let hr = HashedReader::new(
@@ -1213,41 +1198,9 @@ impl<'t> HashedReader<Box<dyn hash2::HashSource + 't>> {
                 remaining_b: None,
             }
         };
-        let (hash_region_start, hash_level) = if data_start >= layout.user_data.start
-        /*layout.hash_tree_layout.level0.page_range.contains(&data_start)*/
-        {
-            (layout.user_data.start, &layout.hash_tree_layout.level0)
-        } else if data_start >= layout.hash_tree.start
-            && data_start <= layout.hash_tree.start + layout.hash_tree.len.to_page_count()
-        {
-            let ho = data_start - layout.hash_tree.start;
-            let levels = [
-                &layout.hash_tree_layout.level3,
-                &layout.hash_tree_layout.level2,
-                &layout.hash_tree_layout.level1,
-                &layout.hash_tree_layout.level0,
-            ];
-            let top_idx = levels
-                .iter()
-                .rev()
-                .enumerate()
-                .find(|(_, l)| l.is_top())
-                .expect("No way unsupported")
-                .0;
-            let active_levels = &levels[levels.len() - 1 - top_idx..];
-            let mut res = None;
-            for level in active_levels.iter().rev() {
-                if level.page_range.contains(&ho) {
-                    res = Some((layout.hash_tree.start + level.page_range.start, *level));
-                    break;
-                }
-            }
-            res.unwrap()
-        } else {
-            todo!()
-        };
-        let hash_reader: Box<dyn HashSource + 't> = if hash_level == &layout.hash_tree_layout.level0
-        {
+        let hash_reader: Box<dyn HashSource + 't> = if data_start >= layout.user_data.start {
+            let hash_region_start = layout.user_data.start;
+            let hash_level = &layout.hash_tree_layout.level0;
             // page offset relative to hashed region of l0
             let hash_region_loc = data_start - hash_region_start;
             // page offset relative to hashed region of l0
@@ -1289,13 +1242,49 @@ impl<'t> HashedReader<Box<dyn hash2::HashSource + 't>> {
             };
             hash_reader.fetch_next_hash_block()?;
             Box::new(hash_reader)
-        } else if hash_level.is_top() {
-            Box::new(hash2::StaticHeaderHashSource { hash: &l1_hashs })
         } else {
-            Box::new(hash2::StaticHashSource {
-                hashs: &l1_hashs,
-                offset: 0,
-            })
+            // if data_start >= layout.hash_tree.start
+            //             && data_start <= layout.hash_tree.start + layout.hash_tree.len.to_page_count()
+            //         {
+            let levels = [
+                &layout.hash_tree_layout.level3,
+                &layout.hash_tree_layout.level2,
+            ];
+            let top_idx = levels
+                .iter()
+                .rev()
+                .enumerate()
+                .find(|(_, l)| l.is_top())
+                .expect("No way unsupported")
+                .0;
+            let active_levels = &levels[levels.len() - 1 - top_idx..];
+            let mut hashsource: Box<dyn hash2::HashSource + 't> =
+                Box::new(hash2::StaticHeaderHashSource { hash: l1_hashs });
+            for level in active_levels {
+                let mut stsrc = hash2::StreamHashSource {
+                    hash_buffer: [0u8; 4096],
+                    hash_offset: 0,
+                    upper_hash_reader: hashsource,
+                    hash_reader: {
+                        let (hash_io, in_hash) = mpsc::channel::<Bytes>(10);
+                        reader.new(
+                            hash_io,
+                            (layout.hash_tree.start + level.page_range.start)
+                                .to_bytes()
+                                .0 as usize,
+                            (layout.hash_tree.start + level.page_range.end).to_bytes().0 as usize
+                                - 1,
+                        );
+                        ChannelReader {
+                            in_prov_valid: in_hash,
+                            remaining_b: None,
+                        }
+                    },
+                };
+                stsrc.fetch_next_hash_block()?;
+                hashsource = Box::new(stsrc)
+            }
+            hashsource
         };
         let reader = Self {
             buffer: [0u8; 4096],
