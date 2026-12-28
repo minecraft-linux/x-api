@@ -858,19 +858,24 @@ where
             }
 
             // TODO stream download third_level via single HashedReader and collapse
-            let levels = [&layout.hash_tree_layout.level3, &layout.hash_tree_layout.level2, &layout.hash_tree_layout.level1];
-            let top_idx = levels.iter().rev().enumerate().find(|(_, l)|l.is_top()).expect("No way unsupported").0;
+            let levels = [
+                &layout.hash_tree_layout.level3,
+                &layout.hash_tree_layout.level2,
+                &layout.hash_tree_layout.level1,
+            ];
+            let top_idx = levels
+                .iter()
+                .rev()
+                .enumerate()
+                .find(|(_, l)| l.is_top())
+                .expect("No way unsupported")
+                .0;
             let active_levels = &levels[levels.len() - 1 - top_idx..];
             let l1_hashs = Arc::new({
                 let mut hash_storage = Vec::new();
                 let mut hash: &[u8] = &xvd_header.top_hash_block_hash;
                 for level in active_levels {
-                    hash_storage = fetch_and_verify_hash_level(
-                        &reader,
-                        &layout,
-                        hash,
-                        level,
-                    )?;
+                    hash_storage = fetch_and_verify_hash_level(&reader, &layout, hash, level)?;
                     hash = &hash_storage;
                 }
                 hash_storage
