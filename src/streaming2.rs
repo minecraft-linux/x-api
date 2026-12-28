@@ -388,7 +388,6 @@ impl Package {
         let start = residients.first().unwrap().offset;
         let end = residients.last().unwrap().offset + residients.last().unwrap().length;
         let rclone = reader.clone();
-        println!("RESIDENT {}, {}", start.to_bytes().0, end.to_bytes().0);
         let prog: Arc<RangeProgress> = {
             let mut registry = self
                 .progress
@@ -406,14 +405,10 @@ impl Package {
         let d2 = destination.clone();
         let layout = self.xvd_header.layout();
         let needs_fetch = self.sfiles.is_empty();
-        let ft: JoinHandle<
-            std::prelude::v1::Result<
-                Vec<(String, u64, u64, u64, bool)>,
-                Box<dyn std::error::Error + Send>,
-            >,
-        > = tokio::task::spawn_blocking(move || {
-            fetch_residual_data(start, end, rclone, prog, d2, layout, needs_fetch)
-        });
+        let ft: JoinHandle<Result<Vec<(String, u64, u64, u64, bool)>>> =
+            tokio::task::spawn_blocking(move || {
+                fetch_residual_data(start, end, rclone, prog, d2, layout, needs_fetch)
+            });
 
         let mut ft = Some(ft);
 
@@ -739,7 +734,7 @@ fn fetch_residual_data<ReaderFactory>(
     d2: String,
     layout: XvdLayout,
     needs_fetch: bool,
-) -> std::prelude::v1::Result<Vec<(String, u64, u64, u64, bool)>, Box<dyn std::error::Error + Send>>
+) -> Result<Vec<(String, u64, u64, u64, bool)>>
 where
     ReaderFactory: RangeReaderFactory + Send + 'static + Clone,
 {
