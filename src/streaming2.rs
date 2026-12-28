@@ -1221,29 +1221,28 @@ impl<'t> HashedReader<Box<dyn hash2::HashSource + 't>> {
             && data_start <= layout.hash_tree.start + layout.hash_tree.len.to_page_count()
         {
             let ho = data_start - layout.hash_tree.start;
-            if layout.hash_tree_layout.level0.page_range.contains(&ho) {
-                (
-                    layout.hash_tree.start + layout.hash_tree_layout.level0.page_range.start,
-                    &layout.hash_tree_layout.level0,
-                )
-            } else if layout.hash_tree_layout.level1.page_range.contains(&ho) {
-                (
-                    layout.hash_tree.start + layout.hash_tree_layout.level1.page_range.start,
-                    &layout.hash_tree_layout.level1,
-                )
-            } else if layout.hash_tree_layout.level2.page_range.contains(&ho) {
-                (
-                    layout.hash_tree.start + layout.hash_tree_layout.level2.page_range.start,
-                    &layout.hash_tree_layout.level2,
-                )
-            } else if layout.hash_tree_layout.level3.page_range.contains(&ho) {
-                (
-                    layout.hash_tree.start + layout.hash_tree_layout.level3.page_range.start,
-                    &layout.hash_tree_layout.level3,
-                )
-            } else {
-                todo!()
+            let levels = [
+                &layout.hash_tree_layout.level3,
+                &layout.hash_tree_layout.level2,
+                &layout.hash_tree_layout.level1,
+                &layout.hash_tree_layout.level0,
+            ];
+            let top_idx = levels
+                .iter()
+                .rev()
+                .enumerate()
+                .find(|(_, l)| l.is_top())
+                .expect("No way unsupported")
+                .0;
+            let active_levels = &levels[levels.len() - 1 - top_idx..];
+            let mut res = None;
+            for level in active_levels.iter().rev() {
+                if level.page_range.contains(&ho) {
+                    res = Some((layout.hash_tree.start + level.page_range.start, *level));
+                    break;
+                }
             }
+            res.unwrap()
         } else {
             todo!()
         };
