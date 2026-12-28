@@ -1207,56 +1207,7 @@ impl<'t> HashedReader<Box<dyn HashSource + 't>> {
                 remaining_b: None,
             }
         };
-        let hash_reader: Box<dyn HashSource + 't> = if data_start >= layout.user_data.start {
-            assert!(&layout.hash_tree_layout.level1 == hash_layer.unwrap());
-            let hash_region_start = layout.user_data.start;
-            let hash_level = &layout.hash_tree_layout.level0;
-            // page offset relative to hashed region of l0
-            let hash_region_loc = data_start - hash_region_start;
-            // page offset relative to hashed region of l0
-            let hash_region_loc_pages = hash_region_loc.0 as usize;
-            // page offset in l0 hash level
-            let hash_pages = hash_region_loc_pages.div(HASH_ENTRIES_IN_PAGE);
-            // hash index of l0 hash level
-            let hash_pages_index = hash_region_loc_pages % HASH_ENTRIES_IN_PAGE;
-            // page offset in l1 hash level
-            let hash_pages_l1 = hash_pages.div(HASH_ENTRIES_IN_PAGE);
-            // hash index of l1 hash level
-            let hash_pages_l1_index = hash_pages % HASH_ENTRIES_IN_PAGE;
-            let hash_bytes_start =
-                (layout.hash_tree.start + hash_level.page_range.start + Pages(hash_pages as u32))
-                    .to_bytes()
-                    .0 as usize;
-            let hash_reader = {
-                let (hash_io, in_hash) = mpsc::channel::<Bytes>(10);
-                reader.new(
-                    hash_io,
-                    hash_bytes_start,
-                    data_length.map_or(0, |v| {
-                        hash_bytes_start /* Do not multiply byte offset */ + ((v.0 as usize).div_ceil(HASH_ENTRIES_IN_PAGE) + 1/* Why + 1? */) * 4096 - 1
-                    }),
-                );
-                ChannelReader {
-                    in_prov_valid: in_hash,
-                    remaining_b: None,
-                }
-            };
-            let mut hash_reader = StreamHashSource {
-                upper_hash_reader: StaticHashSource {
-                    hashs: &hashs[4096 * hash_pages_l1..],
-                    offset: hash_pages_l1_index,
-                },
-                hash_reader,
-                hash_buffer: [0u8; 4096],
-                hash_offset: hash_pages_index,
-            };
-            hash_reader.fetch_next_hash_block()?;
-            Box::new(hash_reader)
-        } else {
-            assert!(
-                data_start >= layout.hash_tree.start
-                    && data_start <= layout.hash_tree.start + layout.hash_tree.len.to_page_count()
-            );
+        let hash_reader: Box<dyn HashSource + 't> = {
             let levels = [
                 &layout.hash_tree_layout.level3,
                 &layout.hash_tree_layout.level2,
@@ -1270,32 +1221,69 @@ impl<'t> HashedReader<Box<dyn HashSource + 't>> {
                 .find(|(_, l)| hash_layer.map_or_else(|| l.is_top(), |hl| hl == **l))
                 .expect("No way unsupported")
                 .0;
+            let bottom_idx = levels
+                .iter()
+                .enumerate()
+                .find(|(_, hl)| hl.page_range.contains(&data_start))
+                .map_or(levels.len(), |(i, _)| i);
             let active_levels =
-                &levels[levels.len() - hash_layer.map_or_else(|| 1, |_| 0) - top_idx..];
+                &levels[levels.len() - hash_layer.map_or_else(|| 1, |_| 0) - top_idx..bottom_idx];
+            let mut offsets: Vec<_> = Vec::with_capacity(active_levels.len());
+            let mut creg_pages = if data_start >= layout.user_data.start {
+                assert!(&layout.hash_tree_layout.level1 == hash_layer.unwrap());
+                let hash_region_start = layout.user_data.start;
+                // page offset relative to hashed region of l0
+                let hash_region_loc = data_start - hash_region_start;
+                hash_region_loc
+            } else {
+                let hash_level = levels[bottom_idx];
+                let hash_region_start = layout.hash_tree.start + hash_level.page_range.start;
+                // page offset relative to hashed region of l0
+                let hash_region_loc = data_start - hash_region_start;
+                hash_region_loc
+            }
+            .0 as usize;
+            let mut data_length = data_length;
+            for level in active_levels.iter().rev() {
+                // page offset in upper hash level
+                let hash_pages = creg_pages.div(HASH_ENTRIES_IN_PAGE);
+                // hash index of upper hash level
+                let hash_pages_index = creg_pages % HASH_ENTRIES_IN_PAGE;
+                creg_pages = hash_pages;
+                data_length = data_length.map(|d| {
+                    Pages((hash_pages_index + d.0 as usize).div_ceil(HASH_ENTRIES_IN_PAGE) as u32)
+                });
+                offsets.push((level, hash_pages, hash_pages_index, data_length));
+            }
             let mut hashsource: Box<dyn HashSource + 't> = if hash_layer.is_none() {
+                assert!(data_length.unwrap_or(Pages(1)) == Pages(1));
                 Box::new(StaticHeaderHashSource { hash: hashs })
             } else {
                 Box::new(StaticHashSource {
-                    hashs: hashs,
-                    offset: 0,
+                    hashs: &hashs[4096 * creg_pages.div(HASH_ENTRIES_IN_PAGE)..],
+                    offset: creg_pages % HASH_ENTRIES_IN_PAGE,
                 })
             };
-            for level in active_levels {
-                if level.page_range.contains(&data_start) {
-                    break;
-                }
+            for (level, hash_pages, hash_pages_index, data_length) in offsets.iter().rev() {
                 let mut stsrc = StreamHashSource {
                     hash_buffer: [0u8; 4096],
-                    hash_offset: 0,
+                    hash_offset: *hash_pages_index,
                     upper_hash_reader: hashsource,
                     hash_reader: {
                         let (hash_io, in_hash) = mpsc::channel::<Bytes>(10);
                         reader.new(
                             hash_io,
-                            (layout.hash_tree.start + level.page_range.start)
-                                .to_bytes()
-                                .0 as usize,
-                            (layout.hash_tree.start + level.page_range.end).to_bytes().0 as usize
+                            (layout.hash_tree.start
+                                + level.page_range.start
+                                + Pages(*hash_pages as u32))
+                            .to_bytes()
+                            .0 as usize,
+                            (layout.hash_tree.start
+                                + data_length.map_or(level.page_range.end, |d| {
+                                    level.page_range.start + Pages(*hash_pages as u32) + d
+                                }))
+                            .to_bytes()
+                            .0 as usize
                                 - 1,
                         );
                         ChannelReader {
