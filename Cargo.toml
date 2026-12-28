@@ -27,7 +27,7 @@ xodus = { git = "https://github.com/xodus-gaming/xodus", version = "0.1.0", feat
 zerocopy = "0.8.63"
 
 [lib]
-crate-type = ["dylib"] 
+crate-type = ["cdylib"] 
 
 [patch.crates-io]
 ntfs = { git = "https://github.com/xodus-gaming/ntfs.git" }
