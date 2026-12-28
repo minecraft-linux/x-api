@@ -1470,18 +1470,6 @@ mod hash2 {
             })
         }
     }
-
-    fn test_hashsource() {
-        let buf = [0u8; 0];
-        let mut h = StaticHashSource {
-            hashs: &buf,
-            offset: 0,
-        };
-        let hs: &mut dyn HashSource = &mut h;
-        let entry = hs.next().unwrap();
-        entry.last().unwrap();
-        hs.next().unwrap();
-    }
 }
 
 #[test]
