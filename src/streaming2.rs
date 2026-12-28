@@ -1238,7 +1238,7 @@ impl<'t> HashedReader<Box<dyn HashSource + 't>> {
             } else {
                 let hash_level = levels[bottom_idx];
                 let hash_region_start = layout.hash_tree.start + hash_level.page_range.start;
-                // page offset relative to hashed region of l0
+                // page offset relative to hashed region of upper layer levels[bottom_idx - 1]
                 let hash_region_loc = data_start - hash_region_start;
                 hash_region_loc
             }
