@@ -84,7 +84,7 @@ pub extern "system" fn fetch_package(
         })
         .await
         {
-            Ok(v) => unsafe { success(p, Arc::into_raw(Arc::new(v))) },
+            Ok(v) => unsafe { success(p, Arc::into_raw(v)) },
             Err(e) => unsafe { failure(p, CString::new(e.to_string()).unwrap().as_ptr()) },
         }
     });

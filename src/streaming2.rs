@@ -732,18 +732,18 @@ where
     };
     let mut fout = {
         let file_name = PathBuf::from(&d2).join(".xodus-streaming.msixvc");
-        std::fs::create_dir_all(file_name.parent().to_result("no parent").unwrap()).unwrap();
-        File::create(file_name).unwrap()
+        std::fs::create_dir_all(file_name.parent().to_result("no parent")?)?;
+        File::create(file_name)?
     };
     let mut written = 0;
     while written < end.0 {
         let bytes_to_copy = min(buf.len(), ((end.0 - written) * 4096) as usize);
-        reader.read_full(&mut buf[..bytes_to_copy]).unwrap();
+        reader.read_full(&mut buf[..bytes_to_copy])?;
         prog.cur.fetch_add(bytes_to_copy, Ordering::SeqCst);
-        fout.write_all(&buf[..bytes_to_copy]).unwrap();
+        fout.write_all(&buf[..bytes_to_copy])?;
         written += (bytes_to_copy / 4096) as u32;
     }
-    fout.sync_all().unwrap();
+    fout.sync_all()?;
 
     if !needs_fetch {
         return Ok(Vec::new());
@@ -752,7 +752,7 @@ where
 
     let file_name = PathBuf::from(&d2).join(".xodus-streaming.msixvc");
 
-    let fin = File::open(file_name).unwrap();
+    let fin = File::open(file_name)?;
 
     let drive_data_offset = layout.drive_data.start.to_bytes().0;
     let drive_plain_len = written as u64 * 4096 - drive_data_offset;
@@ -762,17 +762,15 @@ where
     let gp = gpt::GptConfig::new()
         .writable(false)
         .logical_block_size(gpt::disk::LogicalBlockSize::Lb4096)
-        .open_from_device(drive)
-        .unwrap();
+        .open_from_device(drive)?;
 
     let (_, part) = gp
         .partitions()
         .iter()
         .find(|(_, part)| part.is_used())
-        .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "no used GPT partition found"))
-        .unwrap();
+        .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "no used GPT partition found"))?;
 
-    let part_start = part.bytes_start(*gp.logical_block_size()).unwrap();
+    let part_start = part.bytes_start(*gp.logical_block_size())?;
 
     let bridge = gp.take_device().into_inner();
     let partition_offset = drive_data_offset + part_start;
@@ -780,7 +778,7 @@ where
 
     let mut fs = SyncSubstream::new(bridge, partition_offset, partition_plain_len);
 
-    let reports = collect_ntfs_stream_layouts(&mut fs).unwrap();
+    let reports = collect_ntfs_stream_layouts(&mut fs)?;
     let mut files = Vec::<(String, u64, u64, u64, bool)>::new();
 
     for report in reports {
@@ -812,7 +810,7 @@ where
     Ok(files)
 }
 
-pub async fn stream_fast<ReaderFactory>(reader: ReaderFactory) -> Result<Package>
+pub async fn stream_fast<ReaderFactory>(reader: ReaderFactory) -> Result<Arc<Package>>
 where
     ReaderFactory: RangeReaderFactory + Send + 'static,
 {
@@ -823,7 +821,7 @@ where
         remaining_b: None,
     };
     let r = tokio::task::spawn_blocking(move || {
-        (|| -> Result<Package> {
+        (|| -> Result<Arc<Package>> {
             let mut xvd_header_buf = XvdHeader::buffer();
             header_reader.read_full(&mut xvd_header_buf)?;
             // if we are going to download we need to write this to disk!!!
@@ -867,7 +865,7 @@ where
             let (sfiles, package_files, package_full_name) = parse_user_data(layout, hr)?;
             let (xvc_info, region_headers, region_specs, region_flags) =
                 parse_xvc_info(layout, xvc_info_reader)?;
-            Ok(Package {
+            Ok(Arc::new(Package {
                 xvd_header,
                 hashes: l1_hashs,
                 package_full_name,
@@ -881,7 +879,7 @@ where
                     registry: std::sync::Mutex::new(Vec::new()),
                     ntfs_files: std::sync::Mutex::new(Arc::new(Vec::new())),
                 }),
-            })
+            }))
         })()
     })
     .await?;
