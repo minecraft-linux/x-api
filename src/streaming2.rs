@@ -939,46 +939,7 @@ fn parse_user_data<'t>(
                 layout.user_data.start.to_bytes().0 as usize + XvdUserDataHeader::SIZE;
             hr.assert_position(data_offset + o as usize);
             if file.ends_with("SegmentMetadata.bin") {
-                let segment_header = {
-                    let mut buf = XvdSegmentMetadataHeader::buffer();
-                    hr.read_full(&mut buf)?;
-                    XvdSegmentMetadataHeader::try_from_array(&buf)?
-                };
-
-                let mut segments = Vec::with_capacity(segment_header.segment_count as usize);
-                let mut buf = XvdSegmentMetadataSegment::buffer();
-                for _ in 0..segment_header.segment_count {
-                    hr.read_full(&mut buf)?;
-                    let segment = XvdSegmentMetadataSegment::from_array(&buf);
-                    segments.push(segment);
-                }
-
-                let mut page_offset = 0;
-
-                for segment in segments {
-                    let s = segment.path_length;
-                    let mut buf = vec![0u16, 0];
-                    buf.resize(s as usize, 0);
-                    hr.read_full(buf.as_mut_bytes())?;
-                    // null u16, actually pretty useless waste of space
-                    hr.read_full_discard(2)?;
-                    let file_name: String = String::from_utf16(buf.as_slice())?;
-                    let page_length = if segment.filesize == 0 {
-                        1
-                    } else {
-                        segment.filesize.div_ceil(PAGE_SIZE as u64)
-                    };
-                    sfiles.push((
-                        file_name,
-                        segment.filesize,
-                        page_offset,
-                        page_length,
-                        segment
-                            .flags
-                            .contains(XvdSegmentMetadataSegmentFlags::KEEP_ENCRYPTED_ON_DISK),
-                    ));
-                    page_offset += page_length;
-                }
+                parse_segment_metadata(&mut hr, &mut sfiles)?;
             } else if file.ends_with(".config") || file.ends_with(".json") {
                 let mut data = Vec::with_capacity(s as usize);
                 data.resize(data.capacity(), 0);
@@ -992,6 +953,49 @@ fn parse_user_data<'t>(
         package_full_name
     };
     Ok((sfiles, package_files, package_full_name))
+}
+
+fn parse_segment_metadata<'t, 'y>(
+    hr: &'t mut HashedReader<Box<dyn HashSource + 'y>>,
+    sfiles: &'t mut Vec<(String, u64, u64, u64, bool)>,
+) -> Result<()> {
+    let segment_header = {
+        let mut buf = XvdSegmentMetadataHeader::buffer();
+        hr.read_full(&mut buf)?;
+        XvdSegmentMetadataHeader::try_from_array(&buf)?
+    };
+    let mut segments = Vec::with_capacity(segment_header.segment_count as usize);
+    let mut buf = XvdSegmentMetadataSegment::buffer();
+    for _ in 0..segment_header.segment_count {
+        hr.read_full(&mut buf)?;
+        let segment = XvdSegmentMetadataSegment::from_array(&buf);
+        segments.push(segment);
+    }
+    let mut page_offset = 0;
+    Ok(for segment in segments {
+        let s = segment.path_length;
+        let mut buf = vec![0u16, 0];
+        buf.resize(s as usize, 0);
+        hr.read_full(buf.as_mut_bytes())?;
+        // null u16, actually pretty useless waste of space
+        hr.read_full_discard(2)?;
+        let file_name: String = String::from_utf16(buf.as_slice())?;
+        let page_length = if segment.filesize == 0 {
+            1
+        } else {
+            segment.filesize.div_ceil(PAGE_SIZE as u64)
+        };
+        sfiles.push((
+            file_name,
+            segment.filesize,
+            page_offset,
+            page_length,
+            segment
+                .flags
+                .contains(XvdSegmentMetadataSegmentFlags::KEEP_ENCRYPTED_ON_DISK),
+        ));
+        page_offset += page_length;
+    })
 }
 
 fn parse_xvc_info<'t>(
