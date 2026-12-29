@@ -255,6 +255,7 @@ pub enum ChunkSelector {
     Tag(String),
     Chunk(XvcRegionId),
     Feature(String),
+    File(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -367,8 +368,13 @@ impl Package {
     where
         ReaderFactory: RangeReaderFactory + Send + 'static,
     {
-        self.download_ext(reader, Some(destination), full_key, vec![], Some(file_name))
-            .await
+        self.download_ext(
+            reader,
+            Some(destination),
+            full_key,
+            vec![ChunkSelector::File(file_name)],
+        )
+        .await
     }
 
     pub async fn download_all<ReaderFactory>(
@@ -422,7 +428,7 @@ impl Package {
             *Arc::get_mut(&mut ntfs_files).unwrap() = result;
         }
 
-        self.download_ext(reader, Some(destination), full_key, vec![], None)
+        self.download_ext(reader, Some(destination), full_key, vec![])
             .await?;
         if let Some(ft) = ft.take() {
             _ = ft.await?;
@@ -541,6 +547,29 @@ impl Package {
             }
         }
 
+        if extra_tags.len() == 1
+            && let ChunkSelector::File(file_name) = &extra_tags[0]
+        {
+            file_map = file_map
+                .iter()
+                .filter_map(|(r, l)| {
+                    for entry in l {
+                        if entry.0 == *file_name {
+                            return Some((r.clone(), vec![(*entry).clone()]));
+                        }
+                    }
+                    return None;
+                })
+                .collect()
+        } else if extra_tags
+            .iter()
+            .any(|t| matches!(t, ChunkSelector::File(_)))
+        {
+            Err(std::io::Error::other(
+                "only single file filter is implemented",
+            ))?;
+        }
+
         Ok(file_map)
     }
 
@@ -550,7 +579,6 @@ impl Package {
         destination: Option<String>,
         full_key: Option<[u8; 32]>,
         selectors: Vec<ChunkSelector>,
-        file_name: Option<String>,
     ) -> Result<()>
     where
         ReaderFactory: RangeReaderFactory + Send + 'static,
@@ -559,19 +587,6 @@ impl Package {
         let layout = self.xvd_header.layout();
         let header = self.xvd_header.clone();
         let mut file_map = self.build_file_map_for_selector(selectors)?;
-        file_name.map(|file_name| {
-            file_map = file_map
-                .iter()
-                .filter_map(|(r, l)| {
-                    for entry in l {
-                        if entry.0 == file_name {
-                            return Some((r.clone(), vec![(*entry).clone()]));
-                        }
-                    }
-                    return None;
-                })
-                .collect()
-        });
         file_map = file_map
             .iter()
             .filter(|(_, l)| !l.is_empty())
@@ -677,7 +692,6 @@ impl Package {
             Some(destination),
             full_key,
             vec![ChunkSelector::Chunk(region_id)],
-            None,
         )
         .await
     }
@@ -686,28 +700,7 @@ impl Package {
     where
         ReaderFactory: RangeReaderFactory + Send + 'static + Clone,
     {
-        // self.download_ext(reader, None, None, vec![], None).await
-        let mut handles = Vec::new();
-        for (region, l) in &self.build_file_map()? {
-            if l.is_empty() || region.flags.contains(XvcRegionFlags::ON_DEMAND) {
-                continue;
-            }
-            handles.push(self.download_ext(
-                reader.clone(),
-                None,
-                None,
-                vec![ChunkSelector::Chunk(region.region_id)],
-                None,
-            ));
-            if region.flags.contains(XvcRegionFlags::PREVIEW) {
-                break;
-            }
-        }
-        // tokio::join!(handles);
-        for f in handles {
-            f.await?;
-        }
-
+        self.download_ext(reader, None, None, vec![]).await?;
         Ok(())
     }
 }
