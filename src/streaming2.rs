@@ -812,7 +812,7 @@ where
     Ok(files)
 }
 
-pub async fn stream_fast<ReaderFactory>(reader: ReaderFactory) -> Result<Package>
+pub async fn stream_fast<ReaderFactory>(reader: ReaderFactory) -> Result<Arc<Package>>
 where
     ReaderFactory: RangeReaderFactory + Send + 'static,
 {
@@ -823,7 +823,7 @@ where
         remaining_b: None,
     };
     let r = tokio::task::spawn_blocking(move || {
-        (|| -> Result<Package> {
+        (|| -> Result<Arc<Package>> {
             let mut xvd_header_buf = XvdHeader::buffer();
             header_reader.read_full(&mut xvd_header_buf)?;
             // if we are going to download we need to write this to disk!!!
@@ -867,7 +867,7 @@ where
             let (sfiles, package_files, package_full_name) = parse_user_data(layout, hr)?;
             let (xvc_info, region_headers, region_specs, region_flags) =
                 parse_xvc_info(layout, xvc_info_reader)?;
-            Ok(Package {
+            Ok(Arc::new(Package {
                 xvd_header,
                 hashes: l1_hashs,
                 package_full_name,
@@ -881,7 +881,7 @@ where
                     registry: std::sync::Mutex::new(Vec::new()),
                     ntfs_files: std::sync::Mutex::new(Arc::new(Vec::new())),
                 }),
-            })
+            }))
         })()
     })
     .await?;
