@@ -193,42 +193,6 @@ impl RangeReaderFactory for HttpReaderFactory {
     }
 }
 
-// TODO Fixme refactor hashreader
-fn fetch_and_verify_top_level<ReaderFactory>(
-    reader: &ReaderFactory,
-    layout: &XvdLayout,
-    top_level_hash: &[u8; 32],
-    top_level: &HashTreeLevel,
-) -> Result<Vec<u8>>
-where
-    ReaderFactory: RangeReaderFactory,
-{
-    let (out_io, in_prov_valid) = mpsc::channel::<Bytes>(10);
-    reader.new(
-        out_io,
-        (layout.hash_tree.start + top_level.page_range.start)
-            .to_bytes()
-            .0 as usize,
-        (layout.hash_tree.start + top_level.page_range.end)
-            .to_bytes()
-            .0 as usize
-            - 1,
-    );
-    let mut hash_reader = ChannelReader {
-        in_prov_valid,
-        remaining_b: None,
-    };
-    let mut l3_hashs = vec![0u8; 4096];
-    hash_reader.read_full(&mut l3_hashs)?;
-    let mut sha = sha2::Sha256::new();
-    sha.update(&l3_hashs);
-    if sha.finalize()[0..32] != *top_level_hash {
-        Err(std::io::Error::other("Top Level Hash Table Mismatch"))?;
-    }
-    Ok(l3_hashs)
-}
-
-// TODO Fixme HashReader and reuse it here
 fn fetch_and_verify_hash_level<ReaderFactory>(
     reader: &ReaderFactory,
     layout: &XvdLayout,
@@ -238,39 +202,17 @@ fn fetch_and_verify_hash_level<ReaderFactory>(
 where
     ReaderFactory: RangeReaderFactory,
 {
-    let (out_io, in_prov_valid) = mpsc::channel::<Bytes>(10);
-    reader.new(
-        out_io,
-        (layout.hash_tree.start + lower_level.page_range.start)
-            .to_bytes()
-            .0 as usize,
-        (layout.hash_tree.start + lower_level.page_range.end)
-            .to_bytes()
-            .0 as usize
-            - 1,
-    );
-    let mut hash_reader = ChannelReader {
-        in_prov_valid,
-        remaining_b: None,
-    };
-
+    let mut hash_reader = HashedReader::new(
+        reader,
+        upper_hashs,
+        None,
+        &layout,
+        layout.hash_tree.start + lower_level.page_range.start,
+        Some(lower_level.page_range.end - lower_level.page_range.start),
+    )?;
     let mut lower_hashs = Vec::with_capacity(lower_level.num_pages().to_bytes().0 as usize);
     lower_hashs.resize(lower_hashs.capacity(), 0u8);
     hash_reader.read_full(&mut lower_hashs)?;
-    for (i, c) in upper_hashs
-        .chunks_exact(4096)
-        .flat_map(|p| p.chunks_exact(HASH_ENTRY_LENGTH))
-        .take(lower_level.num_pages().0 as usize)
-        .map(XvdHashEntry::from_slice)
-        .enumerate()
-    {
-        let mut sha = sha2::Sha256::new();
-        sha.update(&lower_hashs[i * 4096..(i + 1) * 4096]);
-        let h = sha.finalize();
-        if h[0..20] != c.block_hash || u32::from_le_bytes(h[20..24].try_into()?) != c.unit {
-            Err(std::io::Error::other("Hash Table Mismatch"))?;
-        }
-    }
     Ok(lower_hashs)
 }
 
@@ -446,7 +388,6 @@ impl Package {
         let start = residients.first().unwrap().offset;
         let end = residients.last().unwrap().offset + residients.last().unwrap().length;
         let rclone = reader.clone();
-        println!("RESIDENT {}, {}", start.to_bytes().0, end.to_bytes().0);
         let prog: Arc<RangeProgress> = {
             let mut registry = self
                 .progress
@@ -464,20 +405,15 @@ impl Package {
         let d2 = destination.clone();
         let layout = self.xvd_header.layout();
         let needs_fetch = self.sfiles.is_empty();
-        let ft: JoinHandle<
-            std::prelude::v1::Result<
-                Vec<(String, u64, u64, u64, bool)>,
-                Box<dyn std::error::Error + Send>,
-            >,
-        > = tokio::task::spawn_blocking(move || {
-            fetch_residual_data(start, end, rclone, prog, d2, layout, needs_fetch)
-        });
+        let ft: JoinHandle<Result<Vec<(String, u64, u64, u64, bool)>>> =
+            tokio::task::spawn_blocking(move || {
+                fetch_residual_data(start, end, rclone, prog, d2, layout, needs_fetch)
+            });
 
         let mut ft = Some(ft);
 
         if needs_fetch {
             let result = ft.take().unwrap().await?.unwrap();
-            // *Arc::get_mut(&mut self.sfiles).unwrap() = result;
             let mut ntfs_files = self
                 .progress
                 .ntfs_files
@@ -492,19 +428,6 @@ impl Package {
             _ = ft.await?;
         }
         Ok(())
-        // let mut handles = Vec::new();
-        // for (region, l) in &self.build_file_map() {
-        //     if l.is_empty() {
-        //         continue;
-        //     }
-        //     handles.push(self.download_ext(reader.clone(), Some(destination.clone()), full_key, vec![ChunkSelector::Chunk(region.region_id)], None));
-        // }
-        // // tokio::join!(handles);
-        // for f in handles {
-        //     f.await?;
-        // }
-
-        // Ok(())
     }
 
     fn build_file_map(
@@ -678,7 +601,14 @@ impl Package {
         };
 
         let _ = tokio::task::spawn_blocking(move || -> Result<()> {
-            let mut hr = HashedReader::new(&reader, &hashes, &layout, offset, Some(length))?;
+            let mut hr = HashedReader::new(
+                &reader,
+                &hashes,
+                Some(&layout.hash_tree_layout.level1),
+                &layout,
+                offset,
+                Some(length),
+            )?;
             let byte_len = 1 * 4 * 1024;
             let mut buf = bytes::BytesMut::with_capacity(byte_len);
             buf.resize(byte_len, 0);
@@ -790,7 +720,7 @@ fn fetch_residual_data<ReaderFactory>(
     d2: String,
     layout: XvdLayout,
     needs_fetch: bool,
-) -> std::prelude::v1::Result<Vec<(String, u64, u64, u64, bool)>, Box<dyn std::error::Error + Send>>
+) -> Result<Vec<(String, u64, u64, u64, bool)>>
 where
     ReaderFactory: RangeReaderFactory + Send + 'static + Clone,
 {
@@ -903,206 +833,47 @@ where
         (|| -> Result<Package> {
             let mut xvd_header_buf = XvdHeader::buffer();
             header_reader.read_full(&mut xvd_header_buf)?;
+            // if we are going to download we need to write this to disk!!!
             let xvd_header = XvdHeader::try_from_array(&xvd_header_buf)?;
             let layout = xvd_header.layout();
-            let target_offset = layout.user_data.start.to_bytes().0 as usize;
-            let target_end = target_offset + layout.user_data.len.0 as usize;
 
-            let top_level = layout.hash_tree_layout.level3;
-            let second_level = layout.hash_tree_layout.level2;
-            let third_level = layout.hash_tree_layout.level1;
+            if layout.xvc_info.len.0 == 0 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "missing xvc info",
+                ))?;
+            }
 
             let l1_hashs = Arc::new({
-                if top_level.is_top() {
-                    let l3_hashs = fetch_and_verify_top_level(
-                        &reader,
-                        &layout,
-                        &xvd_header.top_hash_block_hash,
-                        &top_level,
-                    )?;
-                    let l2_hashs =
-                        fetch_and_verify_hash_level(&reader, &layout, &l3_hashs, &second_level)?;
-                    fetch_and_verify_hash_level(&reader, &layout, &l2_hashs, &third_level)?
-                } else if second_level.is_top() {
-                    let l2_hashs = fetch_and_verify_top_level(
-                        &reader,
-                        &layout,
-                        &xvd_header.top_hash_block_hash,
-                        &second_level,
-                    )?;
-                    fetch_and_verify_hash_level(&reader, &layout, &l2_hashs, &third_level)?
-                } else if third_level.is_top() {
-                    fetch_and_verify_top_level(
-                        &reader,
-                        &layout,
-                        &xvd_header.top_hash_block_hash,
-                        &third_level,
-                    )?
-                } else {
-                    panic!("No way unsupported");
-                }
+                fetch_and_verify_hash_level(
+                    &reader,
+                    &layout,
+                    &xvd_header.top_hash_block_hash,
+                    &layout.hash_tree_layout.level1,
+                )?
             });
 
-            let mut hr = HashedReader::new(
+            let hr = HashedReader::new(
                 &reader,
                 &l1_hashs,
+                Some(&layout.hash_tree_layout.level1),
                 &layout,
-                Pages(target_offset.div(4096) as u32),
-                Some(Pages(target_end.div_ceil(4096) as u32)),
+                layout.user_data.start,
+                Some(layout.user_data.len.to_page_count()),
             )?;
 
-            let mut xvc_info_reader = HashedReader::new(
+            let xvc_info_reader = HashedReader::new(
                 &reader,
                 &l1_hashs,
+                Some(&layout.hash_tree_layout.level1),
                 &layout,
                 layout.xvc_info.start,
                 Some(layout.xvc_info.len.to_page_count()),
             )?;
 
-            let mut buf = XvdUserDataHeader::buffer();
-            hr.read_full(&mut buf)?;
-            let user_data_header = XvdUserDataHeader::from_array(&buf);
-            if user_data_header.t != 0 {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "error",
-                ))?;
-            }
-            let mut sfiles = Vec::new();
-            let mut package_files = HashMap::<String, String>::new();
-            let package_full_name = {
-                hr.read_full_discard(user_data_header.length as usize - XvdUserDataHeader::SIZE)?;
-                let mut buf = XvdUserDataPackageFilesHeader::buffer();
-                hr.read_full(&mut buf)?;
-                let user_data_package_files_header =
-                    XvdUserDataPackageFilesHeader::from_array(&buf);
-                let package_full_name = String::from_utf16(
-                    &user_data_package_files_header.package_full_name[0
-                        ..user_data_package_files_header
-                            .package_full_name
-                            .iter()
-                            .enumerate()
-                            .find_map(|(i, c)| if *c == 0 { Some(i) } else { None })
-                            .unwrap_or(0)],
-                )?;
-                let mut buf = XvdUserDataPackageFileEntry::buffer();
-                let mut files = Vec::new();
-                for _ in 0..user_data_package_files_header.file_count {
-                    hr.read_full(&mut buf)?;
-                    let user_data_package_file_entry =
-                        XvdUserDataPackageFileEntry::from_array(&buf);
-                    let o = user_data_package_file_entry.offset;
-                    let s: u32 = user_data_package_file_entry.size;
-                    let fullname = user_data_package_file_entry.file_path;
-                    let end = fullname
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(fullname.len());
-                    let pfull_name: String = String::from_utf16(&fullname[..end])?;
-                    files.push((pfull_name, o, s));
-                }
-                for (file, o, s) in files {
-                    let data_offset =
-                        layout.user_data.start.to_bytes().0 as usize + XvdUserDataHeader::SIZE;
-                    hr.assert_position(data_offset + o as usize);
-                    if file.ends_with("SegmentMetadata.bin") {
-                        let segment_header = {
-                            let mut buf = XvdSegmentMetadataHeader::buffer();
-                            hr.read_full(&mut buf)?;
-                            XvdSegmentMetadataHeader::try_from_array(&buf)?
-                        };
-
-                        let mut segments =
-                            Vec::with_capacity(segment_header.segment_count as usize);
-                        let mut buf = XvdSegmentMetadataSegment::buffer();
-                        for _ in 0..segment_header.segment_count {
-                            hr.read_full(&mut buf)?;
-                            let segment = XvdSegmentMetadataSegment::from_array(&buf);
-                            segments.push(segment);
-                        }
-
-                        let mut page_offset = 0;
-
-                        for segment in segments {
-                            let s = segment.path_length;
-                            let mut buf = vec![0u16, 0];
-                            buf.resize(s as usize, 0);
-                            hr.read_full(buf.as_mut_bytes())?;
-                            // null u16, actually pretty useless waste of space
-                            hr.read_full_discard(2)?;
-                            let file_name: String = String::from_utf16(buf.as_slice())?;
-                            let page_length = if segment.filesize == 0 {
-                                1
-                            } else {
-                                segment.filesize.div_ceil(PAGE_SIZE as u64)
-                            };
-                            sfiles.push((
-                                file_name,
-                                segment.filesize,
-                                page_offset,
-                                page_length,
-                                segment.flags.contains(
-                                    XvdSegmentMetadataSegmentFlags::KEEP_ENCRYPTED_ON_DISK,
-                                ),
-                            ));
-                            page_offset += page_length;
-                        }
-                    } else if file.ends_with(".config") || file.ends_with(".json") {
-                        let mut data = Vec::with_capacity(s as usize);
-                        data.resize(data.capacity(), 0);
-                        hr.read_full(&mut data)?;
-                        package_files.insert(file, String::from_utf8(data)?);
-                    } else {
-                        hr.read_full_discard(s as usize)?;
-                    }
-                    hr.assert_position(data_offset + (o + s) as usize);
-                }
-                package_full_name
-            };
-
-            if layout.xvc_info.len.0 == 0 {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "error",
-                ))?;
-            }
-            let (xvc_info, region_headers, region_specs, region_flags) = {
-                let xvc_info = {
-                    let mut buf = XvcInfo::buffer();
-                    xvc_info_reader.read_full(&mut buf)?;
-                    XvcInfo::from_array(&buf)
-                };
-                let region_count = xvc_info.region_count;
-                let mut region_headers: Vec<XvcRegionHeader> =
-                    Vec::with_capacity(region_count as usize);
-                let mut region_specs: Vec<XvcRegionSpecifier> =
-                    Vec::with_capacity(xvc_info.region_specifier_count as usize);
-                let mut region_flags: Vec<u32> = Vec::with_capacity(region_count as usize);
-                if xvc_info.version >= 1 {
-                    let mut buf = XvcRegionHeader::buffer();
-                    for _ in 0..region_count {
-                        xvc_info_reader.read_full(&mut buf)?;
-                        let region_header = XvcRegionHeader::try_from_array(&buf)?;
-                        region_headers.push(region_header);
-                    }
-                    xvc_info_reader
-                        .read_full_discard((xvc_info.update_segment_count * 12) as usize)?;
-                    let mut buf = XvcRegionSpecifier::buffer();
-                    for _ in 0..xvc_info.region_specifier_count {
-                        xvc_info_reader.read_full(&mut buf)?;
-                        let region_spec = XvcRegionSpecifier::from_array(&buf);
-                        region_specs.push(region_spec);
-                    }
-                    if layout.mutable_data.len.0 > 0 {
-                        let mut buf = [0u8; 1];
-                        for _ in 0..region_count {
-                            xvc_info_reader.read_full(&mut buf)?;
-                            region_flags.push(buf[0] as u32);
-                        }
-                    }
-                }
-                (xvc_info, region_headers, region_specs, region_flags)
-            };
+            let (sfiles, package_files, package_full_name) = parse_user_data(layout, hr)?;
+            let (xvc_info, region_headers, region_specs, region_flags) =
+                parse_xvc_info(layout, xvc_info_reader)?;
             Ok(Package {
                 xvd_header,
                 hashes: l1_hashs,
@@ -1122,6 +893,156 @@ where
     })
     .await?;
     r
+}
+
+fn parse_user_data<'t>(
+    layout: XvdLayout,
+    mut hr: HashedReader<Box<dyn HashSource + 't>>,
+) -> Result<(
+    Vec<(String, u64, u64, u64, bool)>,
+    HashMap<String, String>,
+    String,
+)> {
+    let mut buf = XvdUserDataHeader::buffer();
+    hr.read_full(&mut buf)?;
+    let user_data_header = XvdUserDataHeader::from_array(&buf);
+    if user_data_header.t != 0 || user_data_header.length as usize != XvdUserDataHeader::SIZE {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid user data header",
+        ))?;
+    }
+    let mut sfiles = Vec::new();
+    let mut package_files = HashMap::<String, String>::new();
+    let package_full_name = {
+        let mut buf = XvdUserDataPackageFilesHeader::buffer();
+        hr.read_full(&mut buf)?;
+        let user_data_package_files_header = XvdUserDataPackageFilesHeader::from_array(&buf);
+        let package_full_name = String::from_utf16(
+            &user_data_package_files_header.package_full_name[0..user_data_package_files_header
+                .package_full_name
+                .iter()
+                .enumerate()
+                .find_map(|(i, c)| if *c == 0 { Some(i) } else { None })
+                .unwrap_or(0)],
+        )?;
+        let mut buf = XvdUserDataPackageFileEntry::buffer();
+        let mut files = Vec::new();
+        for _ in 0..user_data_package_files_header.file_count {
+            hr.read_full(&mut buf)?;
+            let user_data_package_file_entry = XvdUserDataPackageFileEntry::from_array(&buf);
+            let o = user_data_package_file_entry.offset;
+            let s: u32 = user_data_package_file_entry.size;
+            let fullname = user_data_package_file_entry.file_path;
+            let end = fullname
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(fullname.len());
+            let pfull_name: String = String::from_utf16(&fullname[..end])?;
+            files.push((pfull_name, o, s));
+        }
+        for (file, o, s) in files {
+            let data_offset =
+                layout.user_data.start.to_bytes().0 as usize + XvdUserDataHeader::SIZE;
+            hr.assert_position(data_offset + o as usize);
+            if file.ends_with("SegmentMetadata.bin") {
+                let segment_header = {
+                    let mut buf = XvdSegmentMetadataHeader::buffer();
+                    hr.read_full(&mut buf)?;
+                    XvdSegmentMetadataHeader::try_from_array(&buf)?
+                };
+
+                let mut segments = Vec::with_capacity(segment_header.segment_count as usize);
+                let mut buf = XvdSegmentMetadataSegment::buffer();
+                for _ in 0..segment_header.segment_count {
+                    hr.read_full(&mut buf)?;
+                    let segment = XvdSegmentMetadataSegment::from_array(&buf);
+                    segments.push(segment);
+                }
+
+                let mut page_offset = 0;
+
+                for segment in segments {
+                    let s = segment.path_length;
+                    let mut buf = vec![0u16, 0];
+                    buf.resize(s as usize, 0);
+                    hr.read_full(buf.as_mut_bytes())?;
+                    // null u16, actually pretty useless waste of space
+                    hr.read_full_discard(2)?;
+                    let file_name: String = String::from_utf16(buf.as_slice())?;
+                    let page_length = if segment.filesize == 0 {
+                        1
+                    } else {
+                        segment.filesize.div_ceil(PAGE_SIZE as u64)
+                    };
+                    sfiles.push((
+                        file_name,
+                        segment.filesize,
+                        page_offset,
+                        page_length,
+                        segment
+                            .flags
+                            .contains(XvdSegmentMetadataSegmentFlags::KEEP_ENCRYPTED_ON_DISK),
+                    ));
+                    page_offset += page_length;
+                }
+            } else if file.ends_with(".config") || file.ends_with(".json") {
+                let mut data = Vec::with_capacity(s as usize);
+                data.resize(data.capacity(), 0);
+                hr.read_full(&mut data)?;
+                package_files.insert(file, String::from_utf8(data)?);
+            } else {
+                hr.read_full_discard(s as usize)?;
+            }
+            hr.assert_position(data_offset + (o + s) as usize);
+        }
+        package_full_name
+    };
+    Ok((sfiles, package_files, package_full_name))
+}
+
+fn parse_xvc_info<'t>(
+    layout: XvdLayout,
+    mut xvc_info_reader: HashedReader<Box<dyn HashSource + 't>>,
+) -> Result<(
+    XvcInfo,
+    Vec<XvcRegionHeader>,
+    Vec<XvcRegionSpecifier>,
+    Vec<u32>,
+)> {
+    let xvc_info = {
+        let mut buf = XvcInfo::buffer();
+        xvc_info_reader.read_full(&mut buf)?;
+        XvcInfo::from_array(&buf)
+    };
+    let region_count = xvc_info.region_count;
+    let mut region_headers: Vec<XvcRegionHeader> = Vec::with_capacity(region_count as usize);
+    let mut region_specs: Vec<XvcRegionSpecifier> =
+        Vec::with_capacity(xvc_info.region_specifier_count as usize);
+    let mut region_flags: Vec<u32> = Vec::with_capacity(region_count as usize);
+    if xvc_info.version >= 1 {
+        let mut buf = XvcRegionHeader::buffer();
+        for _ in 0..region_count {
+            xvc_info_reader.read_full(&mut buf)?;
+            let region_header = XvcRegionHeader::try_from_array(&buf)?;
+            region_headers.push(region_header);
+        }
+        xvc_info_reader.read_full_discard((xvc_info.update_segment_count * 12) as usize)?;
+        let mut buf = XvcRegionSpecifier::buffer();
+        for _ in 0..xvc_info.region_specifier_count {
+            xvc_info_reader.read_full(&mut buf)?;
+            let region_spec = XvcRegionSpecifier::from_array(&buf);
+            region_specs.push(region_spec);
+        }
+        if layout.mutable_data.len.0 > 0 {
+            let mut buf = [0u8; 1];
+            for _ in 0..region_count {
+                xvc_info_reader.read_full(&mut buf)?;
+                region_flags.push(buf[0] as u32);
+            }
+        }
+    }
+    Ok((xvc_info, region_headers, region_specs, region_flags))
 }
 
 #[tokio::test]
@@ -1209,14 +1130,6 @@ impl DecryptionsRuntime {
     }
 }
 
-// fn write<T: Write>(x: &[u8]) {
-
-// }
-
-// fn write<T: ~Write>(x: &[u8]) {
-
-// }
-
 /*
 TODO
 - RepairReaderFactory e.g. reader for remote file
@@ -1234,24 +1147,27 @@ TODO
 - Option to call the writer here especially for the hashs themself
  */
 
-struct HashedReader<'t> {
+struct HashedReader<HS: HashSource> {
     buffer: [u8; 4096],
     buffered_len: usize,
     data_reader: ChannelReader,
-    hash_reader: ChannelReader,
-    hash_buffer: [u8; 4096],
-    hash_offset: usize,
-    l1_hashs: &'t [u8],
-    l1_hash_offset: usize,
+    hash_reader: HS,
     stream_pos: usize,
     decryption: Option<DecryptionsRuntime>,
     encypted: bool,
 }
 
-impl<'t> HashedReader<'t> {
+impl<T: HashSource + ?Sized> HashSource for Box<T> {
+    fn next(&mut self) -> Result<&[u8]> {
+        self.as_mut().next()
+    }
+}
+
+impl<'t> HashedReader<Box<dyn HashSource + 't>> {
     fn new<ReaderFactory>(
         reader: &ReaderFactory,
-        l1_hashs: &'t [u8],
+        hashs: &'t [u8],
+        hash_layer: Option<&HashTreeLevel>,
         layout: &XvdLayout,
         data_start: Pages,
         data_length: Option<Pages>,
@@ -1259,7 +1175,7 @@ impl<'t> HashedReader<'t> {
     where
         ReaderFactory: RangeReaderFactory,
     {
-        let xvc_info_reader = {
+        let data_reader = {
             let (out_io, in_prov_valid) = mpsc::channel::<Bytes>(20);
             reader.new(
                 out_io,
@@ -1271,57 +1187,109 @@ impl<'t> HashedReader<'t> {
                 remaining_b: None,
             }
         };
-        // absolute file page position where we load data
-        let data_region_start = data_start;
-        // page offset relative to hashed region of l0
-        let hash_region_loc = data_region_start - layout.user_data.start;
-        // page offset relative to hashed region of l0
-        let hash_region_loc_pages = hash_region_loc.0 as usize;
-        // page offset in l0 hash level
-        let hash_pages = hash_region_loc_pages.div(HASH_ENTRIES_IN_PAGE);
-        // hash index of l0 hash level
-        let hash_pages_index = hash_region_loc_pages % HASH_ENTRIES_IN_PAGE;
-        // page offset in l1 hash level
-        let hash_pages_l1 = hash_pages.div(HASH_ENTRIES_IN_PAGE);
-        // hash index of l1 hash level
-        let hash_pages_l1_index = hash_pages % HASH_ENTRIES_IN_PAGE;
-        let hash_bytes_start = (layout.hash_tree.start
-            + layout.hash_tree_layout.level0.page_range.start
-            + Pages(hash_pages as u32))
-        .to_bytes()
-        .0 as usize;
-        let hash_reader = {
-            let (hash_io, in_hash) = mpsc::channel::<Bytes>(10);
-            reader.new(
-                hash_io,
-                hash_bytes_start,
-                data_length.map_or(0, |v| {
-                    hash_bytes_start /* Do not multiply byte offset */ + ((v.0 as usize).div_ceil(HASH_ENTRIES_IN_PAGE) + 1/* Why + 1? */) * 4096 - 1
-                }),
-            );
-            ChannelReader {
-                in_prov_valid: in_hash,
-                remaining_b: None,
+        let hash_reader: Box<dyn HashSource + 't> = {
+            let levels = [
+                &layout.hash_tree_layout.level3,
+                &layout.hash_tree_layout.level2,
+                &layout.hash_tree_layout.level1,
+                &layout.hash_tree_layout.level0,
+            ];
+            let top_idx = levels
+                .iter()
+                .rev()
+                .enumerate()
+                .find(|(_, l)| hash_layer.map_or_else(|| l.is_top(), |hl| hl == **l))
+                .expect("No way unsupported")
+                .0;
+            let bottom_idx = levels
+                .iter()
+                .enumerate()
+                .find(|(_, hl)| hl.page_range.contains(&data_start))
+                .map_or(levels.len(), |(i, _)| i);
+            let active_levels =
+                &levels[levels.len() - hash_layer.map_or_else(|| 1, |_| 0) - top_idx..bottom_idx];
+            let mut offsets: Vec<_> = Vec::with_capacity(active_levels.len());
+            let mut creg_pages = if data_start >= layout.user_data.start {
+                let hash_region_start = layout.user_data.start;
+                // page offset relative to hashed region of l0
+                let hash_region_loc = data_start - hash_region_start;
+                hash_region_loc
+            } else {
+                let hash_level = levels[bottom_idx];
+                let hash_region_start = layout.hash_tree.start + hash_level.page_range.start;
+                // page offset relative to hashed region of upper layer levels[bottom_idx - 1]
+                let hash_region_loc = data_start - hash_region_start;
+                hash_region_loc
             }
+            .0 as usize;
+            let mut data_length = data_length;
+            for level in active_levels.iter().rev() {
+                // page offset in upper hash level
+                let hash_pages = creg_pages.div(HASH_ENTRIES_IN_PAGE);
+                // hash index of upper hash level
+                let hash_pages_index = creg_pages % HASH_ENTRIES_IN_PAGE;
+                creg_pages = hash_pages;
+                data_length = data_length.map(|d| {
+                    Pages((hash_pages_index + d.0 as usize).div_ceil(HASH_ENTRIES_IN_PAGE) as u32)
+                });
+                offsets.push((level, hash_pages, hash_pages_index, data_length));
+            }
+            let mut hashsource: Box<dyn HashSource + 't> = if hash_layer.is_none() {
+                assert!(data_length.unwrap_or(Pages(1)) == Pages(1));
+                Box::new(StaticHeaderHashSource { hash: hashs })
+            } else {
+                Box::new(StaticHashSource {
+                    hashs: &hashs[4096 * creg_pages.div(HASH_ENTRIES_IN_PAGE)..],
+                    offset: creg_pages % HASH_ENTRIES_IN_PAGE,
+                })
+            };
+            for (level, hash_pages, hash_pages_index, data_length) in offsets.iter().rev() {
+                let mut stsrc = StreamHashSource {
+                    hash_buffer: [0u8; 4096],
+                    hash_offset: *hash_pages_index,
+                    upper_hash_reader: hashsource,
+                    hash_reader: {
+                        let (hash_io, in_hash) = mpsc::channel::<Bytes>(10);
+                        reader.new(
+                            hash_io,
+                            (layout.hash_tree.start
+                                + level.page_range.start
+                                + Pages(*hash_pages as u32))
+                            .to_bytes()
+                            .0 as usize,
+                            (layout.hash_tree.start
+                                + data_length.map_or(level.page_range.end, |d| {
+                                    level.page_range.start + Pages(*hash_pages as u32) + d
+                                }))
+                            .to_bytes()
+                            .0 as usize
+                                - 1,
+                        );
+                        ChannelReader {
+                            in_prov_valid: in_hash,
+                            remaining_b: None,
+                        }
+                    },
+                };
+                stsrc.fetch_next_hash_block()?;
+                hashsource = Box::new(stsrc)
+            }
+            hashsource
         };
-        let mut xvc_info_reader = Self {
+        let reader = Self {
             buffer: [0u8; 4096],
-            hash_buffer: [0u8; 4096],
-            hash_offset: hash_pages_index,
             buffered_len: 0,
-            data_reader: xvc_info_reader,
-            hash_reader: hash_reader,
-            l1_hashs: &l1_hashs[4096 * hash_pages_l1..],
-            l1_hash_offset: hash_pages_l1_index,
+            data_reader,
+            hash_reader,
             stream_pos: data_start.to_bytes().0 as usize,
             decryption: None,
             encypted: true,
         };
-        xvc_info_reader.fetch_next_l0_hash()?;
-
-        Ok(xvc_info_reader)
+        Ok(reader)
     }
+}
 
+impl<HS: HashSource> HashedReader<HS> {
     fn read_full(&mut self, b: &mut [u8]) -> Result<()> {
         // we need to read ahead here by 4096 bytes
         let max_len = b.len();
@@ -1343,50 +1311,39 @@ impl<'t> HashedReader<'t> {
                 .read_full(&mut self.buffer[4096 - self.buffered_len..4096])?;
 
             for i in 0..hash_cnt {
-                let c = XvdHashEntry::from_slice(if self.hash_offset < HASH_ENTRIES_IN_PAGE {
-                    let item = &self.hash_buffer[self.hash_offset * HASH_ENTRY_LENGTH
-                        ..(self.hash_offset + 1) * HASH_ENTRY_LENGTH];
-                    self.hash_offset += 1;
-                    item
-                } else {
-                    self.fetch_next_l0_hash()?;
-                    let item = &self.hash_buffer[0..HASH_ENTRY_LENGTH];
-                    self.hash_offset = 1;
-                    item
-                });
+                let c = self.hash_reader.next()?;
                 // verify
                 let mut sha = sha2::Sha256::new();
-                if i + 1 < hash_cnt {
-                    let sl = &mut b[buffered_end + i * 4096..buffered_end + (i + 1) * 4096];
-                    sha.update(&sl);
-                    self.decryption.as_mut().map(|d| {
-                        let mut page = [0u8; 4096];
-                        page.copy_from_slice(&sl);
-                        d.decrypt(&mut page, c.unit);
-                        sl.copy_from_slice(&page);
-                    });
+                assert!(
+                    ((max_len - (buffered_end + (hash_cnt - 1) * 4096) + self.buffered_len)
+                        == 4096),
+                    "BUG! we need a 4096 block"
+                );
+                let (l, r) = if i + 1 < hash_cnt {
+                    (
+                        &mut b[buffered_end + i * 4096..buffered_end + (i + 1) * 4096],
+                        &mut self.buffer[0..0],
+                    )
                 } else {
-                    assert!(
-                        ((max_len - (buffered_end + i * 4096) + self.buffered_len) == 4096),
-                        "BUG! we need a 4096 block"
-                    );
-                    let l = &mut b[buffered_end + i * 4096..max_len];
-                    let r = &mut self.buffer[4096 - self.buffered_len..4096];
-                    sha.update(&l);
-                    sha.update(&r);
-                    self.decryption.as_mut().map(|d| {
-                        let mut page = [0u8; 4096];
-                        page[..l.len()].copy_from_slice(&l);
-                        page[l.len()..].copy_from_slice(&r);
-                        d.decrypt(&mut page, c.unit);
-                        l.copy_from_slice(&page[..l.len()]);
-                        r.copy_from_slice(&page[l.len()..]);
-                    });
-                }
+                    (
+                        &mut b[buffered_end + i * 4096..max_len],
+                        &mut self.buffer[4096 - self.buffered_len..4096],
+                    )
+                };
+                sha.update(&l);
+                sha.update(&r);
+                self.decryption.as_mut().map(|d| {
+                    let mut page = [0u8; 4096];
+                    page[..l.len()].copy_from_slice(&l);
+                    page[l.len()..].copy_from_slice(&r);
+                    let c = XvdHashEntry::from_slice(c);
+                    d.decrypt(&mut page, c.unit);
+                    l.copy_from_slice(&page[..l.len()]);
+                    r.copy_from_slice(&page[l.len()..]);
+                });
                 let h = sha.finalize();
-                if h[0..20] != c.block_hash
-                    || !self.encypted && u32::from_le_bytes(h[20..24].try_into()?) != c.unit
-                {
+                let hl = if self.encypted { c.len() - 4 } else { c.len() };
+                if h[0..hl] != c[0..hl] {
                     Err(std::io::Error::other(format!(
                         "SHA Mismatch at {}",
                         self.stream_pos
@@ -1406,32 +1363,81 @@ impl<'t> HashedReader<'t> {
         }
         self.read_full(&mut discard_buf[0..l % bz])
     }
-    fn fetch_next_l0_hash(&mut self) -> Result<()> {
-        self.hash_reader.read_full(&mut self.hash_buffer)?;
-        // check this hash
-        if self.l1_hash_offset >= HASH_ENTRIES_IN_PAGE {
-            self.l1_hash_offset = 0;
-            self.l1_hashs = &self.l1_hashs[4096..];
+    fn assert_position(&self, pos: usize) {
+        assert!(self.stream_pos == pos, "{} vs {}", self.stream_pos, pos);
+    }
+}
+
+pub trait HashSource {
+    fn next(&mut self) -> Result<&[u8]>;
+}
+
+struct StaticHeaderHashSource<'t> {
+    hash: &'t [u8],
+}
+
+impl<'t> HashSource for StaticHeaderHashSource<'t> {
+    fn next(&mut self) -> Result<&[u8]> {
+        Ok(self.hash)
+    }
+}
+
+struct StaticHashSource<'t> {
+    hashs: &'t [u8],
+    offset: usize,
+}
+
+impl<'t> HashSource for StaticHashSource<'t> {
+    fn next(&mut self) -> Result<&[u8]> {
+        if self.offset >= HASH_ENTRIES_IN_PAGE {
+            self.offset = 0;
+            self.hashs = &self.hashs[4096..];
         }
-        let c = XvdHashEntry::from_slice({
-            let item = &self.l1_hashs[self.l1_hash_offset * HASH_ENTRY_LENGTH
-                ..(self.l1_hash_offset + 1) * HASH_ENTRY_LENGTH];
-            self.l1_hash_offset += 1;
+        Ok({
+            let item =
+                &self.hashs[self.offset * HASH_ENTRY_LENGTH..(self.offset + 1) * HASH_ENTRY_LENGTH];
+            self.offset += 1;
             item
-        });
+        })
+    }
+}
+
+struct StreamHashSource<T: HashSource> {
+    upper_hash_reader: T,
+    hash_reader: ChannelReader,
+    hash_buffer: [u8; 4096],
+    hash_offset: usize,
+}
+
+impl<T: HashSource> StreamHashSource<T> {
+    fn fetch_next_hash_block(&mut self) -> Result<()> {
+        self.hash_reader.read_full(&mut self.hash_buffer)?;
+        let c = self.upper_hash_reader.next()?;
         let mut sha = sha2::Sha256::new();
         sha.update(&self.hash_buffer);
         let h = sha.finalize();
-        if h[0..20] != c.block_hash || u32::from_le_bytes(h[20..24].try_into()?) != c.unit {
+        if h[0..c.len()] != *c {
             Err(std::io::Error::other(format!(
-                "SHA Mismatch HT! at expect follow up warnings {}",
-                self.stream_pos
+                "SHA Mismatch HT! at expect follow up warnings"
             )))?;
         }
         Ok(())
     }
-    fn assert_position(&self, pos: usize) {
-        assert!(self.stream_pos == pos, "{} vs {}", self.stream_pos, pos);
+}
+
+impl<T: HashSource> HashSource for StreamHashSource<T> {
+    fn next(&mut self) -> Result<&[u8]> {
+        Ok(if self.hash_offset < HASH_ENTRIES_IN_PAGE {
+            let item = &self.hash_buffer
+                [self.hash_offset * HASH_ENTRY_LENGTH..(self.hash_offset + 1) * HASH_ENTRY_LENGTH];
+            self.hash_offset += 1;
+            item
+        } else {
+            self.fetch_next_hash_block()?;
+            let item = &self.hash_buffer[0..HASH_ENTRY_LENGTH];
+            self.hash_offset = 1;
+            item
+        })
     }
 }
 
